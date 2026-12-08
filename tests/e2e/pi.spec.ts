@@ -21,7 +21,9 @@ writeFileSync(join(agent, 'models.json'), JSON.stringify({
 writeFileSync(join(agent, 'settings.json'), JSON.stringify({ defaultProvider: 'fake', defaultModel: 'fake-model', tuiMode: 'fullscreen' }))
 const env = { ...baseEnv(), PI_CODING_AGENT_DIR: agent }
 
-const term = new Terminal(['pi', '-ne', '-e', join(ROOT, 'pi', 'index.ts'), '--no-session'], ROOT, env, ROWS, COLS, 'pi-')
+// npm run puts the repo's node_modules/.bin first in PATH, so a bare `pi` runs the devDependency.
+// CI sets E2E_PI to the build pinned in .github/tools/test, which a Dependabot bump leaves alone.
+const term = new Terminal([process.env.E2E_PI ?? 'pi', '-ne', '-e', join(ROOT, 'pi', 'index.ts'), '--no-session'], ROOT, env, ROWS, COLS, 'pi-')
 const checks: Record<string, boolean> = {}
 
 function bandChip(n: number): [number, number] | null {
