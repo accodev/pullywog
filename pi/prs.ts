@@ -14,6 +14,8 @@ export type Item = {
   // `opened 2 days ago`, `merged 3 hours ago`...
   when: string
   created?: string
+  // GitHub's updatedAt: a push, a review or a comment changes it.
+  updated?: string
   head?: string
   base?: string
   additions?: number
@@ -67,7 +69,7 @@ export type Sched = { at: number; delay: number; print: string; errors: number }
 const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined) => {
   const i = e?.item
   if (!i) return e?.missing ? 'missing' : '?'
-  return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review].join(':')
+  return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review, i.updated].join(':')
 }
 export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => entries.map(printOne).join(' ')
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
@@ -83,6 +85,18 @@ export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' 
 }
 export const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= s.delay
 
+// The numbers one ask of a reference sends. A known answer waits for its repo's turn, then the
+// repo goes in one query: the number asked for and each live one whose own answer has aged, so a
+// busy PR does not drag its settled neighbours along every 10 s. An entry with no answer yet (one
+// first seen during a rate limit) waits only on itself: its repo's schedule may never come round.
+export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number): number[] {
+  const hit = entries.find(([n]) => n === number)?.[1]
+  if (hit?.loading) return []
+  if (!hit || force) return [number]
+  if (!hit.item && !hit.missing ? now - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, now)) return []
+  return entries.filter(([n, e]) => !e.loading && entryDelay(e) < Infinity && (n === number || now - e.at >= entryDelay(e))).map(([n]) => n)
+}
+
 // The cached answers of one repo, by number, for the schedule and for asking the whole repo at once.
 export function repoEntries(cache: Map<string, Entry>, repo: string): [number, Entry][] {
   const prefix = `${repo.toLowerCase()}#`
@@ -95,7 +109,11 @@ export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefi
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
   for (const [repo, list] of byRepo) {
-    const live = list.filter((t) => entryDelay(lookup(t)) < Infinity && !lookup(t)?.loading)
+    // Each number waits for its own delay too: a busy PR does not drag a settled one along.
+    const live = list.filter((t) => {
+      const e = lookup(t)
+      return entryDelay(e) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e))
+    })
     if (!live.length || !isDue(sched.get(repo.toLowerCase()), now)) continue
     due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
   }
@@ -117,6 +135,8 @@ export const LIMIT_MS = 60_000
 // host's token, and this one goes to api.github.com.
 export const TOKEN_ARGV = ['gh', 'auth', 'token', '--hostname', 'github.com']
 
+// The longest GitHub asks to wait: its primary limit resets every hour.
+export const MAX_PARK_MS = 3_600_000
 export const rateMessage = (until: number) => `GitHub rate limit: retrying at ${new Date(until).toTimeString().slice(0, 5)}`
 
 // GitHub's rate limits: the primary one answers 200 with a RATE_LIMITED error, a secondary one 403
@@ -129,7 +149,9 @@ export function rateLimit(status: number, headers: Record<string, string>, stdou
   if (!blocked && !empty) return undefined
   const retry = Number(headers['retry-after'])
   const reset = Number(headers['x-ratelimit-reset']) * 1000
-  return { blocked, until: retry > 0 ? now + retry * 1000 : reset > now ? reset : undefined }
+  const until = retry > 0 ? now + retry * 1000 : reset > now ? reset : undefined
+  // A wrong clock or a bad header should not park the session for days.
+  return { blocked, until: until === undefined ? undefined : Math.min(until, now + MAX_PARK_MS) }
 }
 
 // A gh spawn costs about 40 ms of CPU per poll; a request on a kept-alive connection costs a
@@ -290,13 +312,13 @@ export function plainCells(line: string): string[] {
 // The Claude Code mod's query: the band and the card need the same fields.
 export const FIELDS = `
   __typename
-  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt mergedAt closedAt headRefName baseRefName
+  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt updatedAt mergedAt closedAt headRefName baseRefName
     statusCheckRollup { contexts(first: 100) { totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
       nodes { __typename ... on CheckRun { name conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } }
     latestReviews(first: 20) { nodes { state author { login } } }
     reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
     reviewThreads(first: 100) { nodes { isResolved path line } } }
-  ... on Issue { number title url state stateReason author { login } comments { totalCount } createdAt closedAt }`
+  ... on Issue { number title url state stateReason author { login } comments { totalCount } createdAt updatedAt closedAt }`
 
 export function query(repo: string, numbers: number[]) {
   const [owner, name] = repo.split('/')
@@ -308,7 +330,7 @@ export type Raw = {
   __typename: 'PullRequest' | 'Issue'
   number: number; title: string; url: string; state: string; isDraft?: boolean; stateReason?: string | null
   author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null; mergeStateStatus?: string | null
-  createdAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
+  createdAt?: string; updatedAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
   statusCheckRollup?: {
     contexts: {
       totalCount: number; checkRunCountsByState?: Count[]; statusContextCountsByState?: Count[]
@@ -345,7 +367,7 @@ export function toItem(repo: string, raw: Raw): Item {
   if (raw.__typename === 'Issue') {
     const state = raw.state === 'OPEN' ? 'OPEN' : raw.stateReason === 'NOT_PLANNED' ? 'NOT_PLANNED' : 'COMPLETED'
     const when = state === 'OPEN' ? `opened ${ago(raw.createdAt)}` : `closed ${ago(raw.closedAt)}`
-    return { kind: 'issue', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when, created: raw.createdAt, comments: raw.comments?.totalCount ?? 0 }
+    return { kind: 'issue', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when, created: raw.createdAt, updated: raw.updatedAt, comments: raw.comments?.totalCount ?? 0 }
   }
   const contexts = raw.statusCheckRollup?.contexts
   const counts = [...(contexts?.checkRunCountsByState ?? []), ...(contexts?.statusContextCountsByState ?? [])]
@@ -359,7 +381,7 @@ export function toItem(repo: string, raw: Raw): Item {
   const when = state === 'MERGED' ? `merged ${ago(raw.mergedAt)}` : state === 'CLOSED' ? `closed ${ago(raw.closedAt)}` : `opened ${ago(raw.createdAt)}`
   return {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
-    created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
+    created: raw.createdAt, updated: raw.updatedAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
     review: raw.reviewDecision ?? undefined, mergeState: raw.mergeStateStatus ?? undefined,
     checks: { ok, failed, pending: Math.max(0, total - ok - failed), total },
