@@ -85,14 +85,18 @@ function nextSched(prev: Sched | undefined, entries: Entry[], failed: boolean, a
 const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= s.delay
 // The numbers one ask of a reference sends. A known answer waits for its repo's turn, then the
 // repo goes in one query: the number asked for and each live one whose own answer has aged, so a
-// busy PR does not drag its settled neighbours along every 10 s. An entry with no answer yet (one
-// first seen during a rate limit) waits only on itself: its repo's schedule may never come round.
+// busy PR does not drag its settled neighbours along every 10 s.
+// An entry with no answer that is not a failure (one first seen during a rate limit, or one gh
+// cannot read yet) waits only on itself: its repo's schedule may never come round, as a merged PR
+// makes it Infinity. A failure keeps its repo's backoff, or a timeout would be asked every 10 s.
+const waiting = (e: Entry, s: Sched | undefined) => !e.item && !e.missing && !s?.errors
 function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, at: number): number[] {
   const hit = entries.find(([n]) => n === number)?.[1]
   if (hit?.loading) return []
   if (!hit || force) return [number]
-  if (!hit.item && !hit.missing ? at - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, at)) return []
-  return entries.filter(([n, e]) => !e.loading && entryDelay(e) < Infinity && (n === number || at - e.at >= entryDelay(e))).map(([n]) => n)
+  if (waiting(hit, s) ? at - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, at)) return []
+  // A render asks for its numbers every second: a known one still goes only when its own delay has passed.
+  return entries.filter(([, e]) => !e.loading && entryDelay(e) < Infinity && at - e.at >= entryDelay(e)).map(([n]) => n)
 }
 // Each repo's schedule, by its lower-cased name: the band's timer and the transcript both obey it.
 const sched = new Map<string, Sched>()
@@ -121,7 +125,8 @@ function duePolls(refs: Tracked[], at: number): { repo: string; numbers: number[
       const e = lookup(t)
       return entryDelay(e) < Infinity && !e?.loading && (!e || at - e.at >= entryDelay(e))
     })
-    if (!live.length || !isDue(sched.get(repo.toLowerCase()), at)) continue
+    const s = sched.get(repo.toLowerCase())
+    if (!live.length || !(isDue(s, at) || live.some((t) => !lookup(t) || waiting(lookup(t)!, s)))) continue
     due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
   }
   return due
