@@ -20,8 +20,8 @@ export type Item = {
   deletions?: number
   changedFiles?: number
   review?: string
-  // GitHub's mergeStateStatus is CLEAN: mergeable, checks passing.
-  ready?: boolean
+  // GitHub's mergeStateStatus (CLEAN, UNSTABLE, BLOCKED...).
+  mergeState?: string
   checks?: Checks
   // The failing checks, each with the page of its run.
   failing?: { name: string; url?: string }[]
@@ -203,7 +203,7 @@ export function toItem(repo: string, raw: Raw): Item {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
     created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
-    review: raw.reviewDecision ?? undefined, ready: raw.mergeStateStatus === 'CLEAN',
+    review: raw.reviewDecision ?? undefined, mergeState: raw.mergeStateStatus ?? undefined,
     checks: { ok, failed, pending: Math.max(0, total - ok - failed), total },
     failing: (contexts?.nodes ?? []).filter((c) => FAILED.includes(c.conclusion ?? c.state ?? '')).map((c) => ({ name: c.name ?? c.context ?? '?', url: c.detailsUrl ?? c.targetUrl ?? undefined })),
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
@@ -298,8 +298,16 @@ export function fit(runs: Run[], width: number): Run[] {
   return out
 }
 
-// The user merges their own PRs, so the hint is for those only.
-export const mergeable = (item: Item, viewer: string) => item.kind === 'pr' && item.state === 'OPEN' && !!viewer && item.author === viewer && !!item.ready
+// The user merges their own PRs, so the hint is for those only. GitHub lets UNSTABLE merge too:
+// its failing checks are not required, so it gets the hint in warn. A merged PR gets none: its
+// dot already says merged.
+export function mergeHint(item: Item, viewer: string): 'ready' | 'unstable' | undefined {
+  if (item.kind !== 'pr' || !viewer || item.author !== viewer) return undefined
+  if (item.state !== 'OPEN') return undefined
+  if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS') return 'ready'
+  return item.mergeState === 'UNSTABLE' ? 'unstable' : undefined
+}
+const HINT_TONE = { ready: 'open', unstable: 'warn' } as const
 
 function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number, viewer = ''): Run[] {
   const item = entry?.item
@@ -307,7 +315,8 @@ function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room:
   if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
   else runs.push({ text: `${DOT} `, tone: entry?.error ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
   // After the title, so a cut title keeps it; its cells count in the chip's width.
-  if (item && mergeable(item, viewer)) runs.push({ text: ' ⇡', tone: 'open', bold: true })
+  const hint = item && mergeHint(item, viewer)
+  if (hint) runs.push({ text: ' ⇡', tone: HINT_TONE[hint], bold: true })
   return runs
 }
 

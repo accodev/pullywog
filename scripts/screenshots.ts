@@ -115,8 +115,8 @@ const pr = (o: Partial<Item> & Pick<Item, 'number' | 'title' | 'state' | 'author
 })
 const items: Record<number, Item> = {
   58: pr({ number: 58, title: 'Round the till total to the nearest cent', state: 'OPEN', author: 'lgreen', when: 'opened 2 days ago', created: ago(2), head: 'fix/till-rounding', base: 'main', additions: 48, deletions: 12, changedFiles: 3, review: 'REVIEW_REQUIRED', checks: checks(5, 1, 0), failing: [{ name: 'test (ubuntu)' }], approvedBy: ['mrossi'], threads: [{ path: 'till.ts', line: 40 }], requested: ['you'] }),
-  61: pr({ number: 61, title: 'Add the receipt footer to the printer queue', state: 'OPEN', author: 'you', when: 'opened 5 hours ago', created: ago(0.2), additions: 120, deletions: 4, changedFiles: 6, checks: checks(6, 0, 0), ready: true }),
-  64: pr({ number: 64, title: 'Bump the payment SDK to 7.2', state: 'DRAFT', author: 'dkim', when: 'opened 1 day ago', created: ago(1), additions: 8, deletions: 8, changedFiles: 2, checks: checks(6, 0, 0) }),
+  61: pr({ number: 61, title: 'Add the receipt footer to the printer queue', state: 'OPEN', author: 'you', when: 'opened 5 hours ago', created: ago(0.2), additions: 120, deletions: 4, changedFiles: 6, checks: checks(6, 0, 0), mergeState: 'CLEAN' }),
+  64: pr({ number: 64, title: 'Bump the payment SDK to 7.2', state: 'OPEN', author: 'you', when: 'opened 1 day ago', created: ago(1), additions: 8, deletions: 8, changedFiles: 2, checks: checks(5, 1, 0), failing: [{ name: 'lint (optional)' }], mergeState: 'UNSTABLE' }),
   52: pr({ number: 52, title: 'Cache the tax tables per store', state: 'MERGED', author: 'mrossi', when: 'merged 3 days ago', created: ago(6), additions: 210, deletions: 31, changedFiles: 9, checks: checks(6, 0, 0), approvedBy: ['you'] }),
   49: pr({ number: 49, title: 'Retry a failed card payment once', state: 'CLOSED', author: 'lgreen', when: 'closed 4 days ago', created: ago(9), additions: 30, deletions: 2, changedFiles: 1, checks: checks(5, 0, 0) }),
 }
@@ -133,7 +133,7 @@ const head = [`${bold('❯')} what is left before the release?`, '', `${dim('●
 const reply = [
   decorate('  - #58 rounds the till total; one check fails and your review is asked for.', lookup),
   decorate('  - #61 adds the receipt footer; its checks pass and it is ready to merge.', lookup),
-  decorate('  - #64 bumps the payment SDK and is still a draft.', lookup),
+  decorate('  - #64 bumps the payment SDK; an optional check fails, but it can merge.', lookup),
   '',
   decorate('  #52 already went in, and #49 was closed in favour of #58.', lookup),
   '',
