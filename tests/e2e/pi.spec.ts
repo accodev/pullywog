@@ -5,7 +5,7 @@
 // `npm run e2e:pi`. Each screen is saved as text in e2e-out/. Exit code 0 means every check passed.
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { baseEnv, copied, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
+import { baseEnv, checkGh, ghSpy, copied, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
 import { startModel } from './model.ts'
 
 const ROWS = 45, COLS = 140
@@ -23,7 +23,8 @@ const env = { ...baseEnv(), PI_CODING_AGENT_DIR: agent }
 
 // npm run puts the repo's node_modules/.bin first in PATH, so a bare `pi` runs the devDependency.
 // CI sets E2E_PI to the build pinned in .github/tools/test, which a Dependabot bump leaves alone.
-const term = new Terminal([process.env.E2E_PI ?? 'pi', '-ne', '-e', join(ROOT, 'pi', 'index.ts'), '--no-session'], ROOT, env, ROWS, COLS, 'pi-')
+const spy = ghSpy(env, 'pi-')
+const term = new Terminal([process.env.E2E_PI ?? 'pi', '-ne', '-e', join(ROOT, 'pi', 'index.ts'), '--no-session'], ROOT, spy.env, ROWS, COLS, 'pi-')
 const checks: Record<string, boolean> = {}
 
 function bandChip(n: number): [number, number] | null {
@@ -122,4 +123,5 @@ try {
   await term.stop()
 }
 
+checkGh(checks, spy.calls())
 report(checks)

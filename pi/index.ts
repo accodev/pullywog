@@ -6,14 +6,12 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, fresh, readGh, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
+  BATCH, bandLines, duePolls, FAST_MS, fresh, githubClient, readGh, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
   toItem, withTracked, withoutTracked, type Band, type Entry, type Hit, type Raw, type Ref, type SavedList, type Style, type Tracked,
 } from './prs.ts'
 
 // Another session may change a shared list: the band reads the file again this often.
 const SHARED_READ_MS = 5_000
-// The band refreshes its PRs' checks and reviews this often.
-const REFRESH_MS = 60_000
 const FOCUS_KEY = 'alt+a'
 
 type Settings = { cardStyle: 'card' | 'github'; trackedBand: boolean; perRow: number; share: boolean }
@@ -89,6 +87,15 @@ export default function pullywog(pi: ExtensionAPI) {
   const seen = new Map<string, Ref>()
   // Keys the transcript asked for before GitHub answered: the replies holding them draw again once it has.
   const asked = new Set<string>()
+  // When each repo of the tracked list was last asked, for the adaptive poll.
+  const polledAt = new Map<string, number>()
+  // Node's fetch keeps the connection to GitHub alive between polls.
+  const graphql = githubClient(run, typeof fetch === 'function'
+    ? async (url, init) => {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) })
+      return { status: res.status, ok: res.ok, text: await res.text() }
+    }
+    : undefined)
 
   let tracked: Tracked[] = []
   let listKey: string | null = null
@@ -153,8 +160,8 @@ export default function pullywog(pi: ExtensionAPI) {
   async function fetchChunk(repo: string, numbers: number[]) {
     // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
     const fail = (error: string) => numbers.forEach((n) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error }))
-    // The query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
-    const out = await run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query: query(repo, numbers) }) })
+    // On the gh fallback the query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
+    const out = await graphql(query(repo, numbers))
     try {
       const read = readGh<{ data?: { viewer?: { login: string }; repository?: Record<string, Raw | null> | null }; errors?: { message: string }[] }>(out.stdout, out.stderr, out.code)
       if ('error' in read) return fail(read.error)
@@ -435,7 +442,9 @@ export default function pullywog(pi: ExtensionAPI) {
     timers.forEach(clearInterval)
     timers = [
       setInterval(reread, SHARED_READ_MS),
-      setInterval(() => tracked.forEach((t) => want(t)), REFRESH_MS),
+      setInterval(() => {
+        for (const d of duePolls(tracked, lookup, polledAt, Date.now())) d.numbers.forEach((number) => want({ repo: d.repo, number }, true))
+      }, FAST_MS),
     ]
   })
 

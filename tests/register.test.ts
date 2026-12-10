@@ -49,7 +49,8 @@ test('draws references in text and in a numbers column with a dot, a link and th
   await clock.settle()
   await clock.settle()
 
-  expect(runs.map((r) => r.slice(0, 3))).toEqual([['gh', 'repo', 'view'], ['gh', 'api', 'graphql']])
+  // The token is read for the direct path; with no http mock the query falls back to gh.
+  expect(runs.map((r) => r.slice(0, 3))).toEqual([['gh', 'repo', 'view'], ['gh', 'auth', 'token'], ['gh', 'api', 'graphql']])
   expect(await ui.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toBeDefined()
   expect(await ui.find({ type: 'Markdown', text: '[1307](https://github.com/acme/pos-api/pull/1307)' })).toBeDefined()
   expect(await ui.findAll({ type: 'Markdown', text: '[#1250](https://github.com/acme/pos-api/issues/1250)' })).toHaveLength(2)
@@ -605,7 +606,7 @@ test('a ⇡ on your own PR: green when ready, yellow when unstable, none once me
   rows.forEach((r, i) => expect(r.length + (i === 0 || i === rows.length - 1 ? 2 : 1)).toBeLessThanOrEqual(75))
 })
 
-test('no ⇡ while the viewer is unknown, and an idle band asks GitHub again every minute', async ($, on) => {
+test('no ⇡ while the viewer is unknown; an idle band asks every 10 s while busy, every 5 min once settled', async ($, on) => {
   const clock = mock.clock(on)
   const clean = { ...PR, author: { login: 'me' }, mergeStateStatus: 'CLEAN' }
   let asked = 0
@@ -613,6 +614,7 @@ test('no ⇡ while the viewer is unknown, and an idle band asks GitHub again eve
   let viewer: { login: string } | null = null
   on('process.run', ($, e) => {
     if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return { value: { exitCode: 1, stdout: '', stderr: 'not logged in', isStdoutTruncated: false, isStderrTruncated: false } }
     asked++
     return ok(JSON.stringify({ data: { viewer, repository: { n1319: { ...clean, mergeStateStatus: status } } } }))
   })
@@ -631,16 +633,88 @@ test('no ⇡ while the viewer is unknown, and an idle band asks GitHub again eve
   const marks = async () => (await band.findAll({ type: 'Text' })).filter((t) => String(t.text) === ' ⇡').length
   expect(asked).toBe(1)
   expect(await marks()).toBe(0)
-  // GitHub has worked it out by the next minute; the band asks again without being drawn first.
+  // UNKNOWN is busy: the first tick starts the repo's clock, the next asks again without a redraw.
   status = 'CLEAN'
-  await clock.advance(60_000)
+  await clock.advance(20_000)
   await clock.settle()
   expect(asked).toBe(2)
   // The viewer is still unknown: a CLEAN PR gets no ⇡ until GitHub names the viewer.
   expect(await marks()).toBe(0)
+  // CLEAN, checks done, no review asked: settled, so the next ask comes after 5 minutes, not 10 s.
   viewer = { login: 'me' }
-  await clock.advance(60_000)
+  await clock.advance(290_000)
+  await clock.settle()
+  expect(asked).toBe(2)
+  await clock.advance(10_000)
   await clock.settle()
   expect(asked).toBe(3)
   expect(await marks()).toBe(1)
+})
+
+test('asks GitHub directly with the token from gh, once; re-reads it on 401; falls back to gh', async ($, on) => {
+  const clock = mock.clock(on)
+  const runs: string[][] = []
+  const tokens = ['tok-1', 'tok-2']
+  const body = JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1307: MERGED } } })
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return ok(`${tokens.shift() ?? ''}\n`)
+    return ok(body)
+  })
+  const sent: { url: string; auth?: string; agent?: string }[] = []
+  const queries: string[] = []
+  let status = 200
+  on('http.fetch', ($, e) => {
+    const h = e.init?.headers ?? {}
+    queries.push(String(e.init?.body))
+    sent.push({ url: e.url, auth: h.Authorization, agent: h['User-Agent'] })
+    if (status === 0) throw new Error('offline')
+    return { value: { status, ok: status === 200, headers: {}, text: status === 200 ? body : '{"message":"Bad credentials"}' } }
+  })
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [1319, 1307].map((number) => ({ repo: 'acme/pos-api', number })) } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  const toasts: string[] = []
+  on('ui.toast', ($, e) => (toasts.push(JSON.stringify(e)), { value: undefined }) as never)
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+  } as never)
+  await clock.settle()
+  await clock.settle()
+  expect(sent).toEqual([{ url: 'https://api.github.com/graphql', auth: 'bearer tok-1', agent: 'pullywog' }])
+  expect(runs.filter((r) => r[1] === 'api')).toHaveLength(0)
+  expect(await band.find({ key: 'pullywog-select-acme/pos-api#1319' })).toBeDefined()
+  // #1319 is settled (no pending checks, review decided): its repo waits 5 minutes. The merged
+  // #1307 is left out of every poll.
+  await clock.advance(60_000)
+  expect(sent).toHaveLength(1)
+  await clock.advance(250_000)
+  await clock.settle()
+  expect(sent).toHaveLength(2)
+  expect(runs.filter((r) => r[1] === 'auth')).toHaveLength(1)
+  // 401: read the token again and retry once; refused again, gh answers.
+  status = 401
+  await clock.advance(300_000)
+  await clock.settle()
+  expect(sent.slice(2).map((s) => s.auth)).toEqual(['bearer tok-1', 'bearer tok-2'])
+  expect(runs.filter((r) => r[1] === 'auth')).toHaveLength(2)
+  expect(runs.filter((r) => r[1] === 'api').at(-1)).toEqual(['gh', 'api', 'graphql', '--input', '-'])
+  const lastGh = runs.filter((r) => r[1] === 'api').length
+  // http throws (an older build, or no network): gh answers.
+  status = 0
+  await clock.advance(300_000)
+  await clock.settle()
+  expect(runs.filter((r) => r[1] === 'api').length).toBe(lastGh + 1)
+  // The merged PR was never asked again: every query after the first names only #1319.
+  expect(queries[0]).toContain('n1307:')
+  expect(queries.slice(1).length).toBeGreaterThan(0)
+  for (const q of queries.slice(1)) expect([q.includes('n1319:'), q.includes('n1307:')]).toEqual([true, false])
+  // And the token is in no store value and no toast.
+  expect(JSON.stringify(store)).not.toContain('tok-')
+  expect(toasts.join('')).not.toContain('tok-')
 })
