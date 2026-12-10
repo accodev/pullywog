@@ -377,8 +377,8 @@ test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5
   const s: Sched = { at: 0, delay: FAST_MS, print: '', errors: 0 }
   assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1), [])
   assert.deepEqual(toAsk(all, 1, false, s, FAST_MS), [1])
-  // The number asked for goes along on its repo's turn, settled or not; a merged one never does.
-  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS), [1, 3])
+  // A render that asks for the settled number does not send it before its own 5 min; a merged one never goes.
+  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS), [1])
   assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS), [])
   assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS), [1, 3])
   assert.deepEqual(toAsk(all, 2, true, s, 0), [2])
@@ -408,6 +408,31 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   assert.equal(gql.parkedUntil(), 0)
   assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock), [1320])
   assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock), [])
+})
+
+test('a number that never got an answer and keeps failing backs off with its repo', () => {
+  const failing: [number, Entry][] = [[5, { at: 0, loading: false, error: 'timeout' }]]
+  const s: Sched = { at: 0, delay: 160_000, print: '', errors: 5 }
+  assert.deepEqual(toAsk(failing, 5, false, s, 10_000), [])
+  assert.deepEqual(toAsk(failing, 5, false, s, 160_000), [5])
+  assert.deepEqual(duePolls([{ repo: 'acme/pos-api', number: 5 }], () => failing[0]![1], new Map([['acme/pos-api', s]]), 10_000), [])
+  // gh cannot read GitHub yet: no failure, so the gray ? is checked again after 5 min, not every 10 s.
+  const unread: [number, Entry][] = [[5, { at: 0, loading: false, error: 'gh: not logged in' }]]
+  const fine: Sched = { at: 0, delay: SLOW_MS, print: '', errors: 0 }
+  assert.deepEqual(toAsk(unread, 5, false, fine, ERROR_TTL_MS), [5])
+})
+
+test('the timer polls a tracked placeholder in a repo whose schedule never comes round', () => {
+  const cache = new Map<string, Entry>([
+    [keyFor('acme/pos-api', 1307), { at: 0, loading: false, item: item({ number: 1307, state: 'MERGED' }) }],
+    [keyFor('acme/pos-api', 1320), { at: 0, loading: false, error: rateMessage(120_000) }],
+  ])
+  const sched = new Map<string, Sched>([['acme/pos-api', { at: 0, delay: Infinity, print: '', errors: 0 }]])
+  const tracked = [1307, 1320].map((number) => ({ repo: 'acme/pos-api', number }))
+  const lookup = (t: Tracked) => cache.get(keyFor(t.repo, t.number))
+  assert.deepEqual(duePolls(tracked, lookup, sched, 5_000), [])
+  assert.deepEqual(duePolls(tracked, lookup, sched, 130_000), [{ repo: 'acme/pos-api', numbers: [1320] }])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), 130_000), [1320])
 })
 
 test('duePolls asks the tracked repos whose turn has come, never a merged PR', () => {

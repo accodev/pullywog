@@ -940,3 +940,54 @@ test('a rate limit with a reset days ahead parks for an hour at most', async ($,
   await clock.settle()
   expect(fetched).toBe(2)
 })
+
+test('a draw every few seconds does not send a settled PR before its own 5 minutes', async ($, on) => {
+  const clock = mock.clock(on)
+  const asked: string[] = []
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    const query = (JSON.parse(String(e.init?.stdin)) as { query: string }).query
+    asked.push([1319, 1400].filter((n) => query.includes(`n${n}:`)).join(' '))
+    const busy = { ...PR, mergeStateStatus: 'UNKNOWN', updatedAt: new Date(clock.now()).toISOString() }
+    const calm = { ...PR, number: 1400, url: 'https://github.com/acme/pos-api/pull/1400', reviewDecision: 'APPROVED', mergeStateStatus: 'CLEAN', statusCheckRollup: null }
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: busy, n1400: calm } } }))
+  })
+  // The band only keeps the clock in step; the draws below drive every ask.
+  tracking(on, [])
+  await $.ui.mount(bandEvent)
+  await $.ui.mount(message('See #1319 and #1400.'))
+  await clock.settle()
+  await clock.settle()
+  for (let i = 0; i < 58; i++) {
+    await clock.advance(5_000)
+    await $.ui.mount({ ...message('See #1319 and #1400.'), requestId: `req-${i}` })
+    await clock.settle()
+  }
+  expect(asked[0]).toBe('1319 1400')
+  expect(asked.length).toBeGreaterThan(10)
+  expect(asked.slice(1).filter((q) => q.includes('1400'))).toEqual([])
+})
+
+test('a number that never got an answer and keeps failing backs off with its repo', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: null } }, errors: [{ message: 'timeout', path: ['repository', 'n1319', 'statusCheckRollup'] }] }))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  // 10 s, then 20 s, then 40 s: asked at 10 and 30 s within the first minute, not every 10 s.
+  for (let i = 0; i < 6; i++) {
+    await clock.advance(10_000)
+    await $.ui.mount({ ...message('See #1319.'), requestId: `req-${i}` })
+    await clock.settle()
+  }
+  expect(asked).toBe(3)
+})
