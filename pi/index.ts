@@ -6,8 +6,8 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, duePolls, FAST_MS, fresh, githubClient, readGh, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
-  toItem, withTracked, withoutTracked, type Band, type Entry, type Hit, type Raw, type Ref, type SavedList, type Style, type Tracked,
+  BATCH, bandLines, duePolls, entryDelay, FAST_MS, githubClient, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
+  withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
 // Another session may change a shared list: the band reads the file again this often.
@@ -87,13 +87,14 @@ export default function pullywog(pi: ExtensionAPI) {
   const seen = new Map<string, Ref>()
   // Keys the transcript asked for before GitHub answered: the replies holding them draw again once it has.
   const asked = new Set<string>()
-  // When each repo of the tracked list was last asked, for the adaptive poll.
-  const polledAt = new Map<string, number>()
-  // Node's fetch keeps the connection to GitHub alive between polls.
+  // Each repo's schedule, by its lower-cased name: the band's timer and the transcript both obey it.
+  const sched = new Map<string, Sched>()
+  // Node's fetch keeps the connection to GitHub alive between polls. A redirect would carry the
+  // token elsewhere, so it fails, and gh answers.
   const graphql = githubClient(run, typeof fetch === 'function'
     ? async (url, init) => {
-      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) })
-      return { status: res.status, ok: res.ok, text: await res.text() }
+      const res = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(20_000) })
+      return { status: res.status, ok: res.ok, text: await res.text(), headers: Object.fromEntries(res.headers) }
     }
     : undefined)
 
@@ -132,9 +133,20 @@ export default function pullywog(pi: ExtensionAPI) {
     if (repo === null) return
     const key = keyFor(repo, r.number)
     const hit = cache.get(key)
-    if (!force && fresh(hit)) return
-    cache.set(key, { ...hit, at: Date.now(), loading: true })
-    queue.set(repo, (queue.get(repo) ?? new Set()).add(r.number))
+    if (hit?.loading) return
+    const now = Date.now()
+    const parked = graphql.parkedUntil()
+    if (parked) {
+      if (!hit) cache.set(key, { at: now, loading: false, error: rateMessage(parked) })
+      return
+    }
+    // A known answer waits for its repo's turn, and then the whole repo goes in one query.
+    if (hit && !force && (entryDelay(hit) === Infinity || !isDue(sched.get(repo.toLowerCase()), now))) return
+    const numbers = hit && !force ? repoEntries(cache, repo).filter(([, e]) => entryDelay(e) < Infinity && !e.loading).map(([n]) => n) : [r.number]
+    for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: now, loading: true })
+    const queued = queue.get(repo) ?? new Set<number>()
+    numbers.forEach((n) => queued.add(n))
+    queue.set(repo, queued)
     if (flushQueued) return
     flushQueued = true
     // Every reference asked for in one pass goes out as one query per repo.
@@ -150,31 +162,34 @@ export default function pullywog(pi: ExtensionAPI) {
       return chunks
     })
     queue.clear()
-    await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers)))
+    const start = Date.now()
+    const clean = await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers)))
+    for (const repo of new Set(jobs.map((j) => j.repo))) {
+      const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
+      sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start))
+    }
     const answered = jobs.some((j) => j.numbers.some((n) => asked.delete(keyFor(j.repo, n))))
     // Pi keeps each message's drawn lines: invalidating them runs the transformer again.
     if (answered) tui?.invalidate()
     tui?.requestRender(answered)
   }
 
-  async function fetchChunk(repo: string, numbers: number[]) {
+  // Whether every number got an answer: a failure backs the repo off.
+  async function fetchChunk(repo: string, numbers: number[]): Promise<boolean> {
     // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
-    const fail = (error: string) => numbers.forEach((n) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error }))
-    // On the gh fallback the query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
-    const out = await graphql(query(repo, numbers))
+    const fail = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error })
     try {
-      const read = readGh<{ data?: { viewer?: { login: string }; repository?: Record<string, Raw | null> | null }; errors?: { message: string }[] }>(out.stdout, out.stderr, out.code)
-      if ('error' in read) return fail(read.error)
-      const body = read.body
-      viewer = body.data?.viewer?.login ?? viewer
-      const found = body.data?.repository
-      if (!found) return fail(body.errors?.[0]?.message ?? (out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`))
-      for (const n of numbers) {
-        const raw = found[`n${n}`]
-        cache.set(keyFor(repo, n), raw ? { at: Date.now(), loading: false, item: toItem(repo, raw) } : { at: Date.now(), loading: false, missing: true })
+      // On the gh fallback the query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
+      const answer = readAnswer(repo, numbers, await graphql(query(repo, numbers)))
+      viewer = answer.viewer ?? viewer
+      for (const g of answer.got) {
+        if (g.error) fail(g.number, g.error)
+        else cache.set(keyFor(repo, g.number), g.item ? { at: Date.now(), loading: false, item: g.item } : { at: Date.now(), loading: false, missing: true })
       }
+      return answer.got.every((g) => !g.error)
     } catch (err) {
-      fail(String(err))
+      numbers.forEach((n) => fail(n, String(err)))
+      return false
     }
   }
 
@@ -443,7 +458,7 @@ export default function pullywog(pi: ExtensionAPI) {
     timers = [
       setInterval(reread, SHARED_READ_MS),
       setInterval(() => {
-        for (const d of duePolls(tracked, lookup, polledAt, Date.now())) d.numbers.forEach((number) => want({ repo: d.repo, number }, true))
+        for (const d of duePolls(tracked, lookup, sched, Date.now())) d.numbers.forEach((number) => want({ repo: d.repo, number }))
       }, FAST_MS),
     ]
   })

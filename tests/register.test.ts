@@ -166,8 +166,9 @@ test('treats a markdown link to a PR or issue as a reference, in text and in a t
 
 test('leaves row numbers and numbers GitHub does not know as plain text', async ($, on) => {
   const clock = mock.clock(on)
-  // GitHub answers null for #999: no such PR or issue.
-  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n999: null } } }))))
+  // GitHub answers null and a NOT_FOUND for #999: no such PR or issue.
+  const notFound = { type: 'NOT_FOUND', path: ['repository', 'n999'], message: 'Could not resolve to an issue or pull request with the number of 999.' }
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n999: null } }, errors: [notFound] }))))
   const rows = '| # | Card |\n|---|---|\n| 7 | One row |\n| 8 | Two rows |\n| 9 | GitHub card |'
   const ui = await $.ui.mount(message(`${rows}\n\nSee #1319 and #999.`))
   await clock.settle()
@@ -633,9 +634,9 @@ test('no ⇡ while the viewer is unknown; an idle band asks every 10 s while bus
   const marks = async () => (await band.findAll({ type: 'Text' })).filter((t) => String(t.text) === ' ⇡').length
   expect(asked).toBe(1)
   expect(await marks()).toBe(0)
-  // UNKNOWN is busy: the first tick starts the repo's clock, the next asks again without a redraw.
+  // UNKNOWN is busy: 10 s later the timer asks again without a redraw.
   status = 'CLEAN'
-  await clock.advance(20_000)
+  await clock.advance(10_000)
   await clock.settle()
   expect(asked).toBe(2)
   // The viewer is still unknown: a CLEAN PR gets no ⇡ until GitHub names the viewer.
@@ -664,10 +665,12 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   })
   const sent: { url: string; auth?: string; agent?: string }[] = []
   const queries: string[] = []
+  const redirects: unknown[] = []
   let status = 200
   on('http.fetch', ($, e) => {
     const h = e.init?.headers ?? {}
     queries.push(String(e.init?.body))
+    redirects.push(e.init?.redirect)
     sent.push({ url: e.url, auth: h.Authorization, agent: h['User-Agent'] })
     if (status === 0) throw new Error('offline')
     return { value: { status, ok: status === 200, headers: {}, text: status === 200 ? body : '{"message":"Bad credentials"}' } }
@@ -696,7 +699,7 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   await clock.advance(250_000)
   await clock.settle()
   expect(sent).toHaveLength(2)
-  expect(runs.filter((r) => r[1] === 'auth')).toHaveLength(1)
+  expect(runs.filter((r) => r[1] === 'auth')).toEqual([['gh', 'auth', 'token', '--hostname', 'github.com']])
   // 401: read the token again and retry once; refused again, gh answers.
   status = 401
   await clock.advance(300_000)
@@ -710,6 +713,12 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   await clock.advance(300_000)
   await clock.settle()
   expect(runs.filter((r) => r[1] === 'api').length).toBe(lastGh + 1)
+  // A redirect is not followed with the token on it: gh answers.
+  status = 302
+  await clock.advance(300_000)
+  await clock.settle()
+  expect(runs.filter((r) => r[1] === 'api').length).toBe(lastGh + 2)
+  expect(new Set(redirects)).toEqual(new Set(['manual']))
   // The merged PR was never asked again: every query after the first names only #1319.
   expect(queries[0]).toContain('n1307:')
   expect(queries.slice(1).length).toBeGreaterThan(0)
@@ -717,4 +726,122 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   // And the token is in no store value and no toast.
   expect(JSON.stringify(store)).not.toContain('tok-')
   expect(toasts.join('')).not.toContain('tok-')
+})
+
+const tracking = (on: Parameters<Parameters<typeof test>[1]>[1], numbers: number[]) => {
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: numbers.map((number) => ({ repo: 'acme/pos-api', number })) } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+}
+const bandEvent = {
+  plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+  viewport: { columns: 120, rows: 40 },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+} as never
+const textOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text?: unknown }[]> }) => (await ui.findAll({ type: 'Text' })).map((t) => String(t.text)).join('\n')
+const failed = (stderr: string) => ({ value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+
+test('a busy repo that does not change backs off to 5 min, and the transcript asks no more than the band', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  let checks = PR.statusCheckRollup
+  const waiting = () => ({ ...PR, reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED', statusCheckRollup: checks })
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: waiting() } } }))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  const start = asked
+  const at = async (ms: number) => (await clock.advance(ms), await clock.settle(), asked - start)
+  // REVIEW_REQUIRED is busy, and nothing changes: 10 s, then 20 s, then 40 s...
+  expect(await at(10_000)).toBe(1)
+  expect(await at(10_000)).toBe(1)
+  expect(await at(10_000)).toBe(2)
+  expect(await at(30_000)).toBe(2)
+  expect(await at(10_000)).toBe(3)
+  // A check run starts: back to 10 s.
+  checks = { contexts: { ...PR.statusCheckRollup.contexts, totalCount: 3 } }
+  expect(await at(80_000)).toBe(4)
+  expect(await at(10_000)).toBe(5)
+})
+
+test('a null with no NOT_FOUND is a failure that retries, not a number GitHub does not know', async ($, on) => {
+  const clock = mock.clock(on)
+  let first = true
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    const body = first
+      ? { data: { viewer: { login: 'me' }, repository: { n1319: null } }, errors: [{ message: 'Something went wrong while executing your query. This may be the result of a timeout', path: ['repository', 'n1319', 'statusCheckRollup'] }] }
+      : { data: { viewer: { login: 'me' }, repository: { n1319: PR } } }
+    first = false
+    return ok(JSON.stringify(body))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  const ui = await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(await textOf(ui)).toContain('result of a timeout')
+  await clock.advance(10_000)
+  await clock.settle()
+  expect(await ui.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toBeDefined()
+})
+
+test('a rate limit holds every request until GitHub\'s reset, and says when', async ($, on) => {
+  const clock = mock.clock(on)
+  let ghAsked = 0
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return ok('tok\n')
+    ghAsked++
+    return ok('{}')
+  })
+  let fetched = 0
+  let limited = true
+  const good = JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1320: { ...PR, number: 1320 } } } })
+  on('http.fetch', () => {
+    fetched++
+    const reset = String(Math.floor(clock.now() / 1000) + 120)
+    return limited
+      ? { value: { status: 200, ok: true, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset }, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}' } }
+      : { value: { status: 200, ok: true, headers: {}, text: good } }
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  const ui = await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(fetched).toBe(1)
+  expect(await textOf(ui)).toMatch(/GitHub rate limit: retrying at \d\d:\d\d/)
+  // A new reference while parked: no request, through HTTP or gh, and the same message.
+  const other = await $.ui.mount({ ...message('And #1320.'), requestId: 'req-2' })
+  await clock.settle()
+  expect(await textOf(other)).toMatch(/GitHub rate limit: retrying at/)
+  await clock.advance(100_000)
+  await clock.settle()
+  expect([fetched, ghAsked]).toEqual([1, 0])
+  limited = false
+  await clock.advance(30_000)
+  await clock.settle()
+  expect(fetched).toBe(2)
+  expect(await ui.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toBeDefined()
+})
+
+test('an empty answer from GitHub says HTTP 200, not gh', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok('tok\n')))
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: '' } }))
+  const ui = await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(await textOf(ui)).toContain('GitHub sent no data (HTTP 200)')
 })

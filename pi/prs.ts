@@ -59,68 +59,145 @@ export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefi
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
 export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
-export const fresh = (e: Entry | undefined, now = Date.now()) => !!e && (e.loading || now - e.at < entryDelay(e))
 
-// The repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
-// A repo seen for the first time was just fetched on sight, so its clock starts now.
-export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, polledAt: Map<string, number>, now: number): { repo: string; numbers: number[] }[] {
+// When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
+// status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
+// wait, so such a repo drifts to the settled rate, and the first change brings it back to 10 s.
+export type Sched = { at: number; delay: number; print: string; errors: number }
+const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined) => {
+  const i = e?.item
+  if (!i) return e?.missing ? 'missing' : '?'
+  return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review].join(':')
+}
+export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => entries.map(printOne).join(' ')
+// A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
+export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[], failed: boolean, at: number): Sched {
+  if (failed) {
+    const errors = (prev?.errors ?? 0) + 1
+    return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
+  }
+  const base = pollDelay(entries)
+  const print = printOf(entries)
+  const same = base === FAST_MS && !!prev && !prev.errors && prev.print === print
+  return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
+}
+export const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= s.delay
+
+// The cached answers of one repo, by number, for the schedule and for asking the whole repo at once.
+export function repoEntries(cache: Map<string, Entry>, repo: string): [number, Entry][] {
+  const prefix = `${repo.toLowerCase()}#`
+  return [...cache].filter(([k]) => k.startsWith(prefix)).map(([k, e]): [number, Entry] => [Number(k.slice(prefix.length)), e]).sort((a, b) => a[0] - b[0])
+}
+
+// The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
+export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number): { repo: string; numbers: number[] }[] {
   const byRepo = new Map<string, Tracked[]>()
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
   for (const [repo, list] of byRepo) {
     const live = list.filter((t) => entryDelay(lookup(t)) < Infinity && !lookup(t)?.loading)
-    if (!live.length) continue
-    const last = polledAt.get(repo)
-    if (last === undefined) { polledAt.set(repo, now); continue }
-    if (now - last < pollDelay(live.map(lookup))) continue
-    polledAt.set(repo, now)
+    if (!live.length || !isDue(sched.get(repo.toLowerCase()), now)) continue
     due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
   }
-  for (const repo of polledAt.keys()) if (!byRepo.has(repo)) polledAt.delete(repo)
   return due
 }
 
 // ---------- Asking GitHub ----------
 
-export type RunOut = { stdout: string; stderr: string; code: number }
+// `limited`: GitHub's rate limit holds every request until then.
+export type RunOut = { stdout: string; stderr: string; code: number; limited?: number }
 export type Runner = (argv: string[], init?: { stdin?: string; timeoutMs?: number }) => Promise<RunOut>
-export type Fetcher = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; ok: boolean; text: string }>
+export type Fetcher = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; ok: boolean; text: string; headers: Record<string, string> }>
 export const GRAPHQL_URL = 'https://api.github.com/graphql'
+// A token gh could not give, or one GitHub refuses again after a re-read, is asked for again after this.
+export const TOKEN_RETRY_MS = 300_000
+// GitHub asks for at least a minute after a secondary limit that names no time.
+export const LIMIT_MS = 60_000
+// gh's token for github.com: GH_HOST or a GitHub Enterprise default host would hand over another
+// host's token, and this one goes to api.github.com.
+export const TOKEN_ARGV = ['gh', 'auth', 'token', '--hostname', 'github.com']
+
+export const rateMessage = (until: number) => `GitHub rate limit: retrying at ${new Date(until).toTimeString().slice(0, 5)}`
+
+// GitHub's rate limits: the primary one answers 200 with a RATE_LIMITED error, a secondary one 403
+// or 429. `blocked`: the answer holds no data. `until`: when GitHub says to ask again, if it says.
+export function rateLimit(status: number, headers: Record<string, string>, stdout: string, stderr: string, now: number): { blocked: boolean; until?: number } | undefined {
+  let typed = false
+  try { typed = ((JSON.parse(stdout) as { errors?: { type?: string }[] }).errors ?? []).some((e) => e?.type === 'RATE_LIMITED') } catch {}
+  const empty = headers['x-ratelimit-remaining'] === '0'
+  const blocked = typed || status === 429 || (status === 403 && (headers['retry-after'] !== undefined || empty || /rate limit/i.test(stdout))) || (status !== 200 && /rate limit/i.test(stderr))
+  if (!blocked && !empty) return undefined
+  const retry = Number(headers['retry-after'])
+  const reset = Number(headers['x-ratelimit-reset']) * 1000
+  return { blocked, until: retry > 0 ? now + retry * 1000 : reset > now ? reset : undefined }
+}
 
 // A gh spawn costs about 40 ms of CPU per poll; a request on a kept-alive connection costs a
-// fraction. The token is read once from gh and lives only in this closure: never stored, logged or
+// fraction. The token is read from gh and lives only in this closure: never stored, logged or
 // put in an error. gh stays the fallback, for a host without fetch, no token, or a token GitHub refuses.
-export function githubClient(run: Runner, fetcher: Fetcher | undefined) {
+export function githubClient(run: Runner, fetcher: Fetcher | undefined, now: () => number = Date.now) {
   let token: Promise<string | null> | undefined
-  const readToken = () => run(['gh', 'auth', 'token'], { timeoutMs: 15_000 }).then((o) => (o.code === 0 && o.stdout.trim() ? o.stdout.trim() : null), () => null)
-  const viaGh = (query: string) => run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query }) })
-  const direct = async (t: string, query: string) => {
+  let tokenAt = 0
+  let noToken = false
+  let directOffUntil = 0
+  let parkedUntil = 0
+  let parks = 0
+  const readToken = () => {
+    tokenAt = now()
+    token = run(TOKEN_ARGV, { timeoutMs: 15_000 })
+      .then((o) => (o.code === 0 && o.stdout.trim() ? o.stdout.trim() : null), () => null)
+      .then((t) => ((noToken = !t), t))
+    return token
+  }
+  // A timeout or a locked keyring at startup should not pin the session to gh.
+  const currentToken = () => (!token || (noToken && now() - tokenAt >= TOKEN_RETRY_MS) ? readToken() : token)
+  // Repos that got a 401 on the same token share one re-read.
+  const reread = (used: Promise<string | null>) => (token === used ? readToken() : token!)
+  type Answer = { status: number; headers: Record<string, string>; out: RunOut }
+  const viaGh = async (query: string): Promise<Answer> => {
+    const out = await run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query }) })
+    return { status: out.code === 0 ? 200 : 0, headers: {}, out }
+  }
+  const direct = async (t: string, query: string): Promise<Answer> => {
     const res = await fetcher!(GRAPHQL_URL, { method: 'POST', headers: { Authorization: `bearer ${t}`, 'User-Agent': 'pullywog', 'Content-Type': 'application/json' }, body: JSON.stringify({ query }) })
+    // A redirect would carry the token to another place: gh answers instead.
+    if (res.status >= 300 && res.status < 400) throw new Error(`HTTP ${res.status}`)
     let why = ''
     try { why = String((JSON.parse(res.text) as { message?: string }).message ?? '') } catch {}
+    const stderr = res.ok ? (res.text.trim() ? '' : `HTTP ${res.status}`) : `HTTP ${res.status}${why ? `: ${why}` : ''}`
     // The shape gh gives, so one reader handles both: the body on stdout, the status on stderr.
-    return { status: res.status, out: { stdout: res.text, stderr: res.ok ? '' : `HTTP ${res.status}${why ? `: ${why}` : ''}`, code: res.ok ? 0 : 1 } }
+    return { status: res.status, headers: res.headers ?? {}, out: { stdout: res.text, stderr, code: res.ok ? 0 : 1 } }
   }
-  return async (query: string): Promise<RunOut> => {
-    if (!fetcher) return viaGh(query)
-    token ??= readToken()
-    let t = await token
+  const send = async (query: string): Promise<Answer> => {
+    if (!fetcher || now() < directOffUntil) return viaGh(query)
+    const used = currentToken()
+    const t = await used
     if (!t) return viaGh(query)
     try {
-      let r = await direct(t, query)
-      if (r.status === 401) {
-        // A token refreshed or revoked since: gh has the current one.
-        token = readToken()
-        t = await token
-        if (!t) return viaGh(query)
-        r = await direct(t, query)
-        if (r.status === 401) return viaGh(query)
-      }
-      return r.out
+      const r = await direct(t, query)
+      if (r.status !== 401) return r
+      // A token refreshed or revoked since: gh has the current one.
+      const next = await reread(used)
+      const again = next && next !== t ? await direct(next, query) : undefined
+      if (again && again.status !== 401) return again
+      directOffUntil = now() + TOKEN_RETRY_MS
+      return viaGh(query)
     } catch {
       return viaGh(query)
     }
   }
+  const ask = async (query: string): Promise<RunOut> => {
+    if (now() < parkedUntil) return { stdout: '', stderr: rateMessage(parkedUntil), code: 1, limited: parkedUntil }
+    const r = await send(query)
+    const limit = rateLimit(r.status, r.headers, r.out.stdout, r.out.stderr, now())
+    if (!limit) {
+      parks = 0
+      return r.out
+    }
+    parkedUntil = limit.until ?? now() + Math.min(LIMIT_MS * 2 ** parks++, SLOW_MS)
+    return limit.blocked ? { stdout: '', stderr: rateMessage(parkedUntil), code: 1, limited: parkedUntil } : { ...r.out, limited: parkedUntil }
+  }
+  return Object.assign(ask, { parkedUntil: () => (now() < parkedUntil ? parkedUntil : 0) })
 }
 
 // On a GitHub 5xx, gh prints the HTML error page on stdout and `HTTP 502` on stderr: name the
@@ -290,6 +367,32 @@ export function toItem(repo: string, raw: Raw): Item {
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
     requested: (raw.reviewRequests?.nodes ?? []).flatMap((r) => r.requestedReviewer?.login ?? []),
     threads: (raw.reviewThreads?.nodes ?? []).filter((t) => !t.isResolved).map((t) => ({ path: t.path, line: t.line })),
+  }
+}
+
+export type GqlError = { message: string; type?: string; path?: (string | number)[] }
+export type Got = { number: number; item?: Item; missing?: true; error?: string }
+// GitHub's answer for one repo's numbers. Only a NOT_FOUND on a number's own alias makes it no
+// reference: a null from a timeout on a large statusCheckRollup, or SAML, is a failure to retry.
+export function readAnswer(repo: string, numbers: number[], out: RunOut): { viewer?: string; got: Got[] } {
+  const fail = (error: string) => ({ got: numbers.map((number) => ({ number, error })) })
+  if (out.limited && out.code !== 0) return fail(out.stderr)
+  const read = readGh<{ data?: { viewer?: { login: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.code)
+  if ('error' in read) return fail(read.error)
+  const body = read.body
+  const viewer = body.data?.viewer?.login
+  const found = body.data?.repository
+  const errors = body.errors ?? []
+  if (!found) return { viewer, ...fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`})`) }
+  const notFound = new Set(errors.filter((e) => e.type === 'NOT_FOUND').map((e) => e.path?.[1]))
+  return {
+    viewer,
+    got: numbers.map((number): Got => {
+      const raw = found[`n${number}`]
+      if (raw) return { number, item: toItem(repo, raw) }
+      if (notFound.has(`n${number}`)) return { number, missing: true }
+      return { number, error: errors.find((e) => e.path?.[1] === `n${number}`)?.message ?? errors[0]?.message ?? `GitHub sent no data for #${number}` }
+    }),
   }
 }
 
