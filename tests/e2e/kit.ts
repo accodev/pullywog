@@ -164,7 +164,9 @@ export function ghSpy(env: Record<string, string>, name: string): { env: Record<
   mkdirSync(OUT, { recursive: true })
   const log = join(OUT, `${name}gh-calls.log`)
   writeFileSync(log, '')
-  writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`)
+  // A ' in a path would end the quoted word early: close it, write an escaped ', and open it again.
+  const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quote(log)}\nexec ${quote(real)} "$@"\n`)
   chmodSync(join(dir, 'gh'), 0o755)
   return { env: { ...env, PATH: `${dir}${delimiter}${env.PATH ?? ''}` }, calls: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
 }
@@ -173,7 +175,7 @@ export function ghSpy(env: Record<string, string>, name: string): { env: Record<
 export function checkGh(checks: Record<string, boolean>, calls: string[] | null) {
   if (!calls) return
   console.log('gh calls:', calls)
-  checks['gh auth token read'] = calls.includes('auth token')
+  checks['gh auth token read for github.com'] = calls.includes('auth token --hostname github.com')
   checks['no gh api graphql'] = !calls.some(c => c.startsWith('api graphql'))
 }
 
