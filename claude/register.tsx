@@ -20,8 +20,8 @@ type Item = {
   deletions?: number
   changedFiles?: number
   review?: string
-  // GitHub's mergeStateStatus is CLEAN: mergeable, checks passing.
-  ready?: boolean
+  // GitHub's mergeStateStatus (CLEAN, UNSTABLE, BLOCKED...).
+  mergeState?: string
   checks?: Checks
   // The failing checks, each with the page of its run.
   failing?: { name: string; url?: string }[]
@@ -526,7 +526,7 @@ function toItem(repo: string, raw: Raw): Item {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
     created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
-    review: raw.reviewDecision ?? undefined, ready: raw.mergeStateStatus === 'CLEAN', checks: { ok, failed, pending: Math.max(0, total - ok - failed), total }, failing,
+    review: raw.reviewDecision ?? undefined, mergeState: raw.mergeStateStatus ?? undefined, checks: { ok, failed, pending: Math.max(0, total - ok - failed), total }, failing,
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
     requested: (raw.reviewRequests?.nodes ?? []).flatMap((r) => r.requestedReviewer?.login ?? []),
     threads: (raw.reviewThreads?.nodes ?? []).filter((t) => !t.isResolved).map((t) => ({ path: t.path, line: t.line })),
@@ -553,6 +553,16 @@ function groupOf(item?: Item) {
   if (item.author === viewer && (item.checks?.failed || item.review === 'CHANGES_REQUESTED')) return 0
   return 1
 }
+// The user merges their own PRs, so the hint is for those only. GitHub lets UNSTABLE merge too:
+// its failing checks are not required, so it gets the hint in warn. A merged PR gets none: its
+// dot already says merged.
+function mergeHint(item: Item, who: string): 'ready' | 'unstable' | undefined {
+  if (item.kind !== 'pr' || !who || item.author !== who) return undefined
+  if (item.state !== 'OPEN') return undefined
+  if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS') return 'ready'
+  return item.mergeState === 'UNSTABLE' ? 'unstable' : undefined
+}
+const HINT_COLOR = { ready: C.open, unstable: C.warn }
 const short = (url: string) => url.replace(/^https:\/\//, '')
 
 // ---------- Drawing ----------
@@ -962,9 +972,9 @@ export const register: Register = (on, options) => {
       const runs: Run[] = [selected === key ? { text: '▎', color: 'suggestion' } : { text: ' ' }]
       if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
       else runs.push({ text: `${DOT} `, color: entry?.error ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
-      // The user merges their own PRs, so the hint is for those only. After the title, so a cut
-      // title keeps it; its cells count in the chip's width.
-      if (item?.kind === 'pr' && item.state === 'OPEN' && viewer && item.author === viewer && item.ready) runs.push({ text: ' ⇡', color: C.open, bold: true })
+      // After the title, so a cut title keeps it; its cells count in the chip's width.
+      const hint = item && mergeHint(item, viewer)
+      if (hint) runs.push({ text: ' ⇡', color: HINT_COLOR[hint], bold: true })
       return runs
     }
 

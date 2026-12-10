@@ -554,7 +554,7 @@ test('the band never draws wider than a narrow body, six to a row asked or not',
   expect(bottom).not.toMatch(/c: copy link/)
 })
 
-test('a green ⇡ marks only your own open PR that GitHub calls CLEAN', async ($, on) => {
+test('a ⇡ on your own PR: green when ready, yellow when unstable, none once merged', async ($, on) => {
   const clock = mock.clock(on)
   // #1 has the longest title of its column, so its column's width comes from the chip with the ⇡.
   const own = (number: number, mergeStateStatus: string | null, over: Record<string, unknown> = {}) =>
@@ -562,8 +562,11 @@ test('a green ⇡ marks only your own open PR that GitHub calls CLEAN', async ($
   const repository = {
     n1: own(1, 'CLEAN'), n2: own(2, 'BLOCKED'), n3: own(3, 'BEHIND'), n4: own(4, 'UNSTABLE'), n5: own(5, 'DIRTY'),
     n6: own(6, 'CLEAN', { isDraft: true }), n7: own(7, null), n8: { ...own(8, 'CLEAN'), author: { login: 'lgreen' } }, n1250: ISSUE,
+    n9: own(9, 'HAS_HOOKS'), n10: own(10, 'UNKNOWN', { state: 'MERGED', mergedAt: MERGED.mergedAt }), n11: { ...own(11, 'UNSTABLE'), author: { login: 'lgreen' } },
+    n12: { ...own(12, 'UNKNOWN', { state: 'MERGED', mergedAt: MERGED.mergedAt }), author: { login: 'lgreen' } }, n13: own(13, 'UNSTABLE', { isDraft: true }),
+    n14: own(14, 'CLEAN', { state: 'CLOSED', closedAt: MERGED.mergedAt }),
   }
-  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 1250]
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 1250, 9, 10, 11, 12, 13, 14]
   const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: numbers.map((number) => ({ repo: 'acme/pos-api', number })) } }
   on('store.get', ($, e) => ({ value: store[e.key] }) as never)
   on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
@@ -581,10 +584,21 @@ test('a green ⇡ marks only your own open PR that GitHub calls CLEAN', async ($
   const one = await chipText(1)
   // Cut to fit 75 cells, the ⇡ stays after the …, green and bold.
   expect(one).toMatch(/… ⇡ *$/)
-  const mark = (await band.findAll({ type: 'Text' })).filter((t) => String(t.text) === ' ⇡')
-  expect(mark).toHaveLength(1)
-  expect([mark[0]!.props.color, mark[0]!.props.bold]).toEqual(['ansi256(2)', true])
-  for (const n of [2, 3, 4, 5, 6, 7, 8, 1250]) expect(await chipText(n)).not.toContain('⇡')
+  // The ⇡'s color and weight on chip n, or undefined when it has none.
+  const markOf = async (n: number) => {
+    const walk = (d: unknown): [unknown, unknown] | undefined => {
+      if (!d || typeof d !== 'object') return undefined
+      const e = d as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+      if (e.type === 'Text' && (e.children ?? []).join('') === ' ⇡') return [e.props?.color, e.props?.bold]
+      for (const c of e.children ?? []) { const hit = walk(c); if (hit) return hit }
+      return undefined
+    }
+    return walk(await band.find({ key: `pullywog-select-acme/pos-api#${n}` }))
+  }
+  expect(await markOf(1)).toEqual(['ansi256(2)', true])
+  expect(await markOf(9)).toEqual(['ansi256(2)', true])
+  expect(await markOf(4)).toEqual(['ansi256(3)', true])
+  for (const n of [2, 3, 5, 6, 7, 8, 1250, 10, 11, 12, 13, 14]) expect(await chipText(n)).not.toContain('⇡')
   const rows = await bandRows(band)
   // The ⇡ counts in its column's width: the full 3-cell gap follows it before the next chip.
   expect(rows[1]).toMatch(/⇡ {3}[ ▎]⬤/)

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import {
-  DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeable, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
+  DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
   withTracked, withoutTracked, fresh, readGh, TRACKED_TTL_MS, TTL_MS, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
 } from './prs.ts'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
@@ -154,18 +154,26 @@ test('each column is as wide as its longest chip and a gap of 3; titles are cut 
   assert.equal(columnsFor([[{ cells: 40, title: 30 }]], 5).title, 8)
 })
 
-test('a ⇡ marks only the viewer\'s own open PR that GitHub calls CLEAN, and survives a cut title', () => {
+test('a ⇡ on the viewer\'s own PR: green ready, yellow unstable, none once merged; it survives a cut title', () => {
   const pr = { __typename: 'PullRequest', number: 7, title: 't', url: 'u', state: 'OPEN', author: { login: 'me' } } as Raw
-  assert.equal(toItem('a/b', { ...pr, mergeStateStatus: 'CLEAN' }).ready, true)
-  for (const m of ['BLOCKED', 'BEHIND', 'UNSTABLE', 'DIRTY', 'UNKNOWN', null, undefined]) assert.equal(toItem('a/b', { ...pr, mergeStateStatus: m }).ready, false)
-  const mine = item({ author: 'me', ready: true })
-  assert.equal(mergeable(mine, 'me'), true)
-  assert.equal(mergeable(mine, 'someone'), false)
-  assert.equal(mergeable(item({ author: 'me', ready: false }), 'me'), false)
-  assert.equal(mergeable(item({ author: 'me', ready: true, state: 'DRAFT' }), 'me'), false)
-  assert.equal(mergeable(item({ author: 'me', ready: true, state: 'MERGED' }), 'me'), false)
-  assert.equal(mergeable(item({ author: 'me', ready: true, kind: 'issue' }), 'me'), false)
-  assert.equal(mergeable(mine, ''), false)
+  assert.equal(toItem('a/b', { ...pr, mergeStateStatus: 'UNSTABLE' }).mergeState, 'UNSTABLE')
+  assert.equal(toItem('a/b', { ...pr, mergeStateStatus: null }).mergeState, undefined)
+  const hint = (over: Partial<Item>, viewer = 'me') => mergeHint(item({ author: 'me', ...over }), viewer)
+  assert.equal(hint({ mergeState: 'CLEAN' }), 'ready')
+  assert.equal(hint({ mergeState: 'HAS_HOOKS' }), 'ready')
+  assert.equal(hint({ mergeState: 'UNSTABLE' }), 'unstable')
+  assert.equal(hint({ state: 'MERGED', mergeState: 'UNKNOWN' }), undefined)
+  for (const m of ['BLOCKED', 'BEHIND', 'DIRTY', 'UNKNOWN', undefined]) assert.equal(hint({ mergeState: m }), undefined)
+  assert.equal(hint({ state: 'DRAFT', mergeState: 'UNSTABLE' }), undefined)
+  assert.equal(hint({ state: 'CLOSED', mergeState: 'CLEAN' }), undefined)
+  assert.equal(hint({ kind: 'issue', mergeState: 'CLEAN' }), undefined)
+  assert.equal(hint({ mergeState: 'UNSTABLE' }, 'someone'), undefined)
+  assert.equal(hint({ state: 'MERGED' }, 'someone'), undefined)
+  assert.equal(hint({ mergeState: 'CLEAN' }, ''), undefined)
+  const mark = (over: Partial<Item>) => chip({ repo: 'a/b', number: 1 }, entry(item({ author: 'me', ...over })), false, style, Infinity, 'me').text
+  assert.match(mark({ mergeState: 'UNSTABLE' }), /\x1b\[33m ⇡\x1b\[39m/)
+  assert.doesNotMatch(mark({ state: 'MERGED' }), /⇡/)
+  const mine = item({ author: 'me', mergeState: 'CLEAN' })
   const c = chip({ repo: 'a/b', number: 61 }, entry(mine), true, style, Infinity, 'me')
   assert.equal(plain(c.text), `▎⬤ #61 ${mine.title} ⇡`)
   assert.equal(c.cells, plain(c.text).length)
@@ -173,7 +181,7 @@ test('a ⇡ marks only the viewer\'s own open PR that GitHub calls CLEAN, and su
   assert.equal(plain(chip({ repo: 'a/b', number: 61 }, entry(mine), false, style, 6, 'me').text), ' ⬤ #61 Fix t… ⇡')
   assert.equal(plain(chip({ repo: 'a/b', number: 61 }, entry(mine), false, style, Infinity, 'other').text), ` ⬤ #61 ${mine.title}`)
   // In the band: the ⇡ counts in the columns, and no line passes the width.
-  const own = (n: number) => item({ number: n, author: 'me', ready: true, title: 'A rather long title for this pull request' })
+  const own = (n: number) => item({ number: n, author: 'me', mergeState: 'CLEAN', title: 'A rather long title for this pull request' })
   const many = [1, 2, 3, 4, 5].map((number) => ({ repo: 'a/b', number }))
   for (const w of [30, 60, 80, 120]) {
     const { lines } = bandLines({ tracked: many, lookup: (t) => entry(own(t.number)), viewer: 'me', selected: null, armed: null, folded: false, perRow: 3, focused: false }, w, style)
