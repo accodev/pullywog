@@ -20,6 +20,8 @@ export type Item = {
   deletions?: number
   changedFiles?: number
   review?: string
+  // GitHub's mergeStateStatus is CLEAN: mergeable, checks passing.
+  ready?: boolean
   checks?: Checks
   // The failing checks, each with the page of its run.
   failing?: { name: string; url?: string }[]
@@ -130,7 +132,7 @@ export function plainCells(line: string): string[] {
 // The Claude Code mod's query: the band and the card need the same fields.
 export const FIELDS = `
   __typename
-  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision createdAt mergedAt closedAt headRefName baseRefName
+  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt mergedAt closedAt headRefName baseRefName
     statusCheckRollup { contexts(first: 100) { totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
       nodes { __typename ... on CheckRun { name conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } }
     latestReviews(first: 20) { nodes { state author { login } } }
@@ -147,7 +149,7 @@ type Count = { state: string; count: number }
 export type Raw = {
   __typename: 'PullRequest' | 'Issue'
   number: number; title: string; url: string; state: string; isDraft?: boolean; stateReason?: string | null
-  author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null
+  author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null; mergeStateStatus?: string | null
   createdAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
   statusCheckRollup?: {
     contexts: {
@@ -201,7 +203,7 @@ export function toItem(repo: string, raw: Raw): Item {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
     created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
-    review: raw.reviewDecision ?? undefined,
+    review: raw.reviewDecision ?? undefined, ready: raw.mergeStateStatus === 'CLEAN',
     checks: { ok, failed, pending: Math.max(0, total - ok - failed), total },
     failing: (contexts?.nodes ?? []).filter((c) => FAILED.includes(c.conclusion ?? c.state ?? '')).map((c) => ({ name: c.name ?? c.context ?? '?', url: c.detailsUrl ?? c.targetUrl ?? undefined })),
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
@@ -296,17 +298,22 @@ export function fit(runs: Run[], width: number): Run[] {
   return out
 }
 
-function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number): Run[] {
+// The user merges their own PRs, so the hint is for those only.
+export const mergeable = (item: Item, viewer: string) => item.kind === 'pr' && item.state === 'OPEN' && !!viewer && item.author === viewer && !!item.ready
+
+function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number, viewer = ''): Run[] {
   const item = entry?.item
   const runs: Run[] = [selected ? { text: '▎', mark: true } : { text: ' ' }]
   if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
   else runs.push({ text: `${DOT} `, tone: entry?.error ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
+  // After the title, so a cut title keeps it; its cells count in the chip's width.
+  if (item && mergeable(item, viewer)) runs.push({ text: ' ⇡', tone: 'open', bold: true })
   return runs
 }
 
 // Text and cells together, so the band can pad chips to tight columns without measuring ANSI.
-export function chip(t: Tracked, entry: Entry | undefined, selected: boolean, s: Style, room = Infinity): { text: string; cells: number } {
-  const runs = chipRuns(t, entry, selected, room)
+export function chip(t: Tracked, entry: Entry | undefined, selected: boolean, s: Style, room = Infinity, viewer = ''): { text: string; cells: number } {
+  const runs = chipRuns(t, entry, selected, room, viewer)
   return { text: draw(runs, s), cells: cellsOf(runs) }
 }
 
@@ -375,7 +382,7 @@ export function bandLines(b: Band, width: number, s: Style): { lines: string[]; 
   for (;;) {
     rows = []
     for (let i = 0; i < flat.length; i += per) rows.push(flat.slice(i, i + per))
-    const sizes = rows.map((r) => r.map((t) => ({ cells: cellsOf(chipRuns(t, b.lookup(t), false, Infinity)), title: b.lookup(t)?.item?.title.length ?? 0 })))
+    const sizes = rows.map((r) => r.map((t) => ({ cells: cellsOf(chipRuns(t, b.lookup(t), false, Infinity, b.viewer)), title: b.lookup(t)?.item?.title.length ?? 0 })))
     layout = columnsFor(sizes, W - INDENT, per > 1 ? MIN_TITLE : 1)
     if (per === 1 || layout.widths.reduce((n, w) => n + w, 0) <= W - INDENT) break
     per--
@@ -385,7 +392,7 @@ export function bandLines(b: Band, width: number, s: Style): { lines: string[]; 
     const runs: Run[] = [{ text: ' '.repeat(INDENT) }]
     r.forEach((t, i) => {
       const key = keyFor(t.repo, t.number)
-      const c = chipRuns(t, b.lookup(t), b.selected === key, layout.title)
+      const c = chipRuns(t, b.lookup(t), b.selected === key, layout.title, b.viewer)
       hits.push({ row: lines.length, from: col, to: col + layout.widths[i]!, target: key })
       runs.push(...c, { text: i < r.length - 1 ? ' '.repeat(Math.max(0, layout.widths[i]! - cellsOf(c))) : '' })
       col += layout.widths[i]!
