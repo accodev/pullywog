@@ -553,3 +553,80 @@ test('the band never draws wider than a narrow body, six to a row asked or not',
   expect(bottom).toMatch(/x: remove/)
   expect(bottom).not.toMatch(/c: copy link/)
 })
+
+test('a green ⇡ marks only your own open PR that GitHub calls CLEAN', async ($, on) => {
+  const clock = mock.clock(on)
+  // #1 has the longest title of its column, so its column's width comes from the chip with the ⇡.
+  const own = (number: number, mergeStateStatus: string | null, over: Record<string, unknown> = {}) =>
+    ({ ...PR, number, title: number === 1 ? 'own 1 with a title long enough to be cut in a narrow band' : `own ${number}`, url: `https://github.com/acme/pos-api/pull/${number}`, author: { login: 'me' }, mergeStateStatus, ...over })
+  const repository = {
+    n1: own(1, 'CLEAN'), n2: own(2, 'BLOCKED'), n3: own(3, 'BEHIND'), n4: own(4, 'UNSTABLE'), n5: own(5, 'DIRTY'),
+    n6: own(6, 'CLEAN', { isDraft: true }), n7: own(7, null), n8: { ...own(8, 'CLEAN'), author: { login: 'lgreen' } }, n1250: ISSUE,
+  }
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 1250]
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: numbers.map((number) => ({ repo: 'acme/pos-api', number })) } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository } }))))
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 80, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 75 },
+  } as never)
+  await clock.settle()
+  await clock.settle()
+  const chipText = async (n: number) => (await band.find({ key: `pullywog-select-acme/pos-api#${n}` }))!.children.map(shown).join('')
+  const one = await chipText(1)
+  // Cut to fit 75 cells, the ⇡ stays after the …, green and bold.
+  expect(one).toMatch(/… ⇡ *$/)
+  const mark = (await band.findAll({ type: 'Text' })).filter((t) => String(t.text) === ' ⇡')
+  expect(mark).toHaveLength(1)
+  expect([mark[0]!.props.color, mark[0]!.props.bold]).toEqual(['ansi256(2)', true])
+  for (const n of [2, 3, 4, 5, 6, 7, 8, 1250]) expect(await chipText(n)).not.toContain('⇡')
+  const rows = await bandRows(band)
+  // The ⇡ counts in its column's width: the full 3-cell gap follows it before the next chip.
+  expect(rows[1]).toMatch(/⇡ {3}[ ▎]⬤/)
+  rows.forEach((r, i) => expect(r.length + (i === 0 || i === rows.length - 1 ? 2 : 1)).toBeLessThanOrEqual(75))
+})
+
+test('no ⇡ while the viewer is unknown, and an idle band asks GitHub again every minute', async ($, on) => {
+  const clock = mock.clock(on)
+  const clean = { ...PR, author: { login: 'me' }, mergeStateStatus: 'CLEAN' }
+  let asked = 0
+  let status = 'UNKNOWN'
+  let viewer: { login: string } | null = null
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    asked++
+    return ok(JSON.stringify({ data: { viewer, repository: { n1319: { ...clean, mergeStateStatus: status } } } }))
+  })
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [{ repo: 'acme/pos-api', number: 1319 }] } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+  } as never)
+  await clock.settle()
+  await clock.settle()
+  const marks = async () => (await band.findAll({ type: 'Text' })).filter((t) => String(t.text) === ' ⇡').length
+  expect(asked).toBe(1)
+  expect(await marks()).toBe(0)
+  // GitHub has worked it out by the next minute; the band asks again without being drawn first.
+  status = 'CLEAN'
+  await clock.advance(60_000)
+  await clock.settle()
+  expect(asked).toBe(2)
+  // The viewer is still unknown: a CLEAN PR gets no ⇡ until GitHub names the viewer.
+  expect(await marks()).toBe(0)
+  viewer = { login: 'me' }
+  await clock.advance(60_000)
+  await clock.settle()
+  expect(asked).toBe(3)
+  expect(await marks()).toBe(1)
+})

@@ -20,6 +20,8 @@ type Item = {
   deletions?: number
   changedFiles?: number
   review?: string
+  // GitHub's mergeStateStatus is CLEAN: mergeable, checks passing.
+  ready?: boolean
   checks?: Checks
   // The failing checks, each with the page of its run.
   failing?: { name: string; url?: string }[]
@@ -122,6 +124,19 @@ function loadTracked($: EngineInterface) {
     // An idle session draws nothing, so its band would keep a list other sessions changed: read
     // the shared list on a timer too.
     if (shareTracked) $.clock.every(SHARED_READ_MS, () => { listReadAt = 0; rereadTracked($) })
+    // want runs only when the band draws, and an idle session draws nothing: without a timer its
+    // chips keep a stale answer, such as the UNKNOWN GitHub gives before it has worked out whether
+    // a PR can merge. The timer ages each entry, so the next want asks again.
+    try {
+      $.clock.every(TTL_MS, () => {
+        for (const t of tracked) {
+          const key = keyFor(t.repo, t.number)
+          const hit = cache.get(key)
+          if (hit && !hit.loading) cache.set(key, { ...hit, at: 0 })
+          want($, { repo: t.repo, number: t.number, label: '' })
+        }
+      })
+    } catch {}
     // Drop the lists idle past TRACKED_TTL_MS, and the one list 0.4 and 0.5 shared.
     for (const key of await $.store.keys()) {
       if (key === 'tracked') await $.store.delete(key)
@@ -414,7 +429,7 @@ function want($: EngineInterface, ref: Ref) {
 
 const FIELDS = `
   __typename
-  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision createdAt mergedAt closedAt headRefName baseRefName
+  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt mergedAt closedAt headRefName baseRefName
     statusCheckRollup { contexts(first: 100) { totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
       nodes { __typename ... on CheckRun { name conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } }
     latestReviews(first: 20) { nodes { state author { login } } }
@@ -464,7 +479,7 @@ type Count = { state: string; count: number }
 type Raw = {
   __typename: 'PullRequest' | 'Issue'
   number: number; title: string; url: string; state: string; isDraft?: boolean; stateReason?: string | null
-  author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null
+  author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null; mergeStateStatus?: string | null
   createdAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
   statusCheckRollup?: {
     contexts: {
@@ -511,7 +526,7 @@ function toItem(repo: string, raw: Raw): Item {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
     created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
-    review: raw.reviewDecision ?? undefined, checks: { ok, failed, pending: Math.max(0, total - ok - failed), total }, failing,
+    review: raw.reviewDecision ?? undefined, ready: raw.mergeStateStatus === 'CLEAN', checks: { ok, failed, pending: Math.max(0, total - ok - failed), total }, failing,
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
     requested: (raw.reviewRequests?.nodes ?? []).flatMap((r) => r.requestedReviewer?.login ?? []),
     threads: (raw.reviewThreads?.nodes ?? []).filter((t) => !t.isResolved).map((t) => ({ path: t.path, line: t.line })),
@@ -947,6 +962,9 @@ export const register: Register = (on, options) => {
       const runs: Run[] = [selected === key ? { text: '▎', color: 'suggestion' } : { text: ' ' }]
       if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
       else runs.push({ text: `${DOT} `, color: entry?.error ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
+      // The user merges their own PRs, so the hint is for those only. After the title, so a cut
+      // title keeps it; its cells count in the chip's width.
+      if (item?.kind === 'pr' && item.state === 'OPEN' && viewer && item.author === viewer && item.ready) runs.push({ text: ' ⇡', color: C.open, bold: true })
       return runs
     }
 

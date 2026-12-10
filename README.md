@@ -27,7 +27,7 @@ A plain click on a reference tracks it in a band above the prompt, between two d
 - waiting: open, with nothing for you to do yet
 - done: merged or closed
 
-Each chip shows the state dot, the number and the title. The bottom line shows the selected PR's author, age and checks, and its keys; it stays one row, so selecting a PR never moves the prompt.
+Each chip shows the state dot, the number and the title. A green ⇡ after the title marks your own PR that GitHub reports ready to merge. The bottom line shows the selected PR's author, age and checks, and its keys; it stays one row, so selecting a PR never moves the prompt.
 
 Sessions in the same GitHub repo share one list, worktrees included.
 
