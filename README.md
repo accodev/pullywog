@@ -21,11 +21,13 @@ The details come from one `gh api graphql` call per repo, cached for 60 seconds.
 
 ## Tracking PRs
 
-A plain click on a reference tracks it in a band above the prompt. The band sorts tracked PRs into three groups:
+A plain click on a reference tracks it in a band above the prompt, between two dotted lines. The top line counts the tracked PRs and the ones that need you. The band lists them in this order:
 
-- needs you: your review is asked for, or your own PR fails its checks or got changes requested
+- need you: your review is asked for, or your own PR fails its checks or got changes requested
 - waiting: open, with nothing for you to do yet
 - done: merged or closed
+
+Each chip shows the state dot, the number and the title. The bottom line shows the selected PR's author, age and checks, and its keys; it stays one row, so selecting a PR never moves the prompt.
 
 Sessions in the same GitHub repo share one list, worktrees included.
 
@@ -44,7 +46,7 @@ To act on a PR, move to the band with its focus key, pick a chip with ↑ ↓, a
 
 In Claude Code the focus key is Ctrl+X, then Tab, unless `abovePrompt:focus` is bound to another key in `~/.claude/keybindings.json`. In Pi it is Alt+A. Esc goes back to the prompt.
 
-A click on the orange bar folds the band.
+In Claude Code the band folds with Claude Code's own `[-]` above it, or Ctrl+X Ctrl+A. In Pi a click on `[-]` or `[+]` at the end of the top dotted line folds and unfolds it.
 
 ## The card
 
@@ -89,7 +91,7 @@ Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots 
 |---|---|---|
 | `cardStyle` | `card` | `card` or `github`, as shown above. |
 | `trackedBand` | `true` | Shows the band of tracked PRs. |
-| `bandPerRow` | `3` | Tracked PRs in a row of a group, 1 to 6. |
+| `bandPerRow` | `3` | Tracked PRs in a row of the band, 1 to 6. |
 | `shareTracked` | `true` | One list per repo. Off, each session keeps its own. |
 
 In Claude Code, set them in `/plugin`, or from the shell:

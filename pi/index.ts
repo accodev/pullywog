@@ -315,7 +315,7 @@ export default function pullywog(pi: ExtensionAPI) {
           },
         })
       }
-      return bandComponent({ bar: (s) => theme.inverse(theme.fg('accent', s)), mark: (s) => theme.fg('accent', s), bold: (s) => theme.bold(s) }, false)
+      return bandComponent({ mark: (s) => theme.fg('accent', s), bold: (s) => theme.bold(s) }, false)
     }, { placement: 'aboveEditor' })
   }
 
@@ -326,7 +326,7 @@ export default function pullywog(pi: ExtensionAPI) {
     selected ??= step(bandState(), 1)
     redraw()
     await c.ui.custom<void>((t, theme, _keys, done) => {
-      const inner = bandComponent({ bar: (s) => theme.inverse(theme.fg('accent', s)), mark: (s) => theme.fg('accent', s), bold: (s) => theme.bold(s) }, true)
+      const inner = bandComponent({ mark: (s) => theme.fg('accent', s), bold: (s) => theme.bold(s) }, true)
       return {
         ...inner,
         render: (width) => inner.render(width),

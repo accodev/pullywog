@@ -261,49 +261,58 @@ export type Band = {
   // Keys are listed only while the band has the keyboard.
   focused: boolean
 }
-export type Style = { bar: (text: string) => string; mark: (text: string) => string; bold: (text: string) => string }
-// What a click at a row and column hits: the bar folds the band, a chip selects its PR.
+export type Style = { mark: (text: string) => string; bold: (text: string) => string }
+// What a click at a row and column hits: the top line folds the band, a chip selects its PR.
 export type Hit = { row: number; from: number; to: number; target: 'bar' | string }
 
-export const LABEL = 10
-// Design I3: the group rows start four cells right of the Tracked PRs bar, as its contents.
-export const INDENT = 4
-const GROUPS = ['needs you', 'waiting', 'done']
+// Design R1: the chips start one cell in, so the dot after the marker sits under the top line's first ┈.
+export const INDENT = 1
+// Shorter than this a title says too little to tell PRs apart: fewer chips go on a row instead.
+const MIN_TITLE = 8
 
 const cut = (s: string, n: number) => (n <= 0 ? '' : s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s)
 
-export function chipWidth(columns: number, perRow: number) {
-  return Math.max(24, Math.min(44, Math.floor((columns - INDENT - LABEL) / perRow) - 1))
+// Lines are built as runs, not strings, so they can be measured and cut without parsing ANSI.
+// `mark` takes the host's accent color.
+export type Run = { text: string; tone?: Tone; bold?: boolean; mark?: boolean }
+const cellsOf = (runs: Run[]) => runs.reduce((n, r) => n + r.text.length, 0)
+const draw = (runs: Run[], s: Style) => runs.map((r) => {
+  let text = r.tone ? paint(r.tone, r.text) : r.text
+  if (r.mark) text = s.mark(text)
+  return r.bold ? s.bold(text) : text
+}).join('')
+
+// Cut run by run, so a cut line keeps each part's color. Pi's main screen throws on a line wider
+// than the terminal, so every band line goes through this last.
+export function fit(runs: Run[], width: number): Run[] {
+  const out: Run[] = []
+  let left = Math.max(0, width)
+  for (const r of runs) {
+    if (left <= 0) break
+    if (r.text.length <= left) { out.push(r); left -= r.text.length; continue }
+    out.push({ ...r, text: cut(r.text, left) })
+    break
+  }
+  return out
 }
 
-// One chip, `width` cells: the edge (▎ when selected), the dot, number, title, author and age, the
-// checks' mark, then spaces to its end.
-export function chip(t: Tracked, entry: Entry | undefined, width: number, selected: boolean, s: Style): string {
+function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number): Run[] {
   const item = entry?.item
-  const runs: { text: string; tone?: Tone; bold?: boolean }[] = []
-  if (!item) runs.push({ text: `${entry?.error ? 'x' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
-  else {
-    const c = item.checks
-    const tail = [
-      // A long login would eat the title: ten cells at most.
-      { text: ` ${cut(item.author, 10)} ${age(item.created)}`, tone: 'dim' as Tone },
-      ...(c?.total ? [{ text: ` ${c.failed ? 'x' : c.pending ? '●' : '✓'}`, tone: (c.failed ? 'closed' : c.pending ? 'warn' : 'open') as Tone }] : []),
-    ]
-    const head = `#${t.number} `
-    const room = Math.max(4, width - 3 - head.length - tail.reduce((n, r) => n + r.text.length, 0) - 1)
-    runs.push({ text: `${DOT} `, tone: entry?.error ? 'dim' : toneOf(item) }, { text: head, tone: 'link', bold: true }, { text: cut(item.title, room) }, ...tail)
-  }
-  const used = 1 + runs.reduce((n, r) => n + r.text.length, 0)
-  const body = runs.map((r) => {
-    const text = r.tone ? paint(r.tone, r.text) : r.text
-    return r.bold ? s.bold(text) : text
-  }).join('')
-  return (selected ? s.mark('▎') : ' ') + body + ' '.repeat(Math.max(1, width - used))
+  const runs: Run[] = [selected ? { text: '▎', mark: true } : { text: ' ' }]
+  if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
+  else runs.push({ text: `${DOT} `, tone: entry?.error ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
+  return runs
+}
+
+// Text and cells together, so the band can pad chips to tight columns without measuring ANSI.
+export function chip(t: Tracked, entry: Entry | undefined, selected: boolean, s: Style, room = Infinity): { text: string; cells: number } {
+  const runs = chipRuns(t, entry, selected, room)
+  return { text: draw(runs, s), cells: cellsOf(runs) }
 }
 
 export function keysFor(b: Band): string[] {
   const picked = b.tracked.find((t) => keyFor(t.repo, t.number) === b.selected)
-  if (!picked) return ['↑↓ move', 'esc back']
+  if (!picked) return []
   const item = b.lookup(picked)?.item
   const keys: string[] = []
   if (item) {
@@ -325,30 +334,106 @@ export function ordered(b: Pick<Band, 'tracked' | 'lookup' | 'viewer'>): Tracked
   return groups
 }
 
-// The band as lines of `width` cells: a blank row, the Tracked PRs bar, then each group's chips,
-// `perRow` to a row with the group's name before its first row, then the keys when focused.
+// Columns take only what their chips need, so short titles leave room for long ones; one title
+// length for all keeps the cut even across the band.
+export function columnsFor(chips: { cells: number; title: number }[][], room: number, min = MIN_TITLE): { widths: number[]; title: number } {
+  const per = Math.max(0, ...chips.map((r) => r.length))
+  const longest = Math.max(0, ...chips.flat().map((c) => c.title))
+  const at = (cap: number) => Array.from({ length: per }, (_, i) => Math.max(0, ...chips.map((r) => (r[i] ? r[i]!.cells - r[i]!.title + Math.min(r[i]!.title, cap) : 0))) + (i < per - 1 ? 3 : 0))
+  let cap = longest
+  while (cap > min && at(cap).reduce((n, w) => n + w, 0) > room) cap--
+  return { widths: at(cap), title: cap }
+}
+
+const fill = (n: number): Run => ({ text: '┈'.repeat(Math.max(0, n)), tone: 'dim' })
+
+// Words when there is room, a count when there is not: the color says pass, fail or running either way.
+export function checksWords(c?: Checks, short = false): Run | null {
+  if (!c?.total) return null
+  if (c.failed) return { text: short ? `✗ ${c.failed}/${c.total}` : `✗ ${c.failed} of ${c.total} checks failed`, tone: 'closed' }
+  if (c.pending) return { text: short ? `◌ ${c.total - c.pending}/${c.total}` : '◌ checks running', tone: 'warn' }
+  return { text: short ? `✓ ${c.ok}/${c.total}` : '✓ checks passed', tone: 'open' }
+}
+
+// The bottom line holds the selected PR's details and keys on one row, so selecting never moves
+// the prompt; no line is wider than `width`, which Pi's main screen would refuse.
 export function bandLines(b: Band, width: number, s: Style): { lines: string[]; hits: Hit[] } {
   if (!b.tracked.length) return { lines: [], hits: [] }
-  const columns = Math.max(40, width) - 2
-  const title = b.folded ? ` ▸ Tracked PRs · ${b.tracked.length}` : ' ▾ Tracked PRs'
-  const lines = ['', '  ' + s.bar(s.bold(title.padEnd(columns)))]
-  const hits: Hit[] = [{ row: 1, from: 2, to: 2 + columns, target: 'bar' }]
+  const W = Math.max(0, width)
+  const need = ordered(b)[0]!.length
+  const toggle = b.folded ? ' [+]' : ' [-]'
+  const head: Run[] = [{ text: '  ' }, { text: '┈┈ ', tone: 'dim' }, { text: 'tracked prs' }, { text: ` · ${b.tracked.length}`, tone: 'dim' }, ...(need ? [{ text: ` · ${need} need you`, tone: 'warn' as Tone }] : []), { text: ' ' }]
+  const lines = ['', draw(fit([...head, fill(W - cellsOf(head) - toggle.length), { text: toggle, tone: 'dim' }], W), s)]
+  const hits: Hit[] = [{ row: 1, from: 2, to: W, target: 'bar' }]
   if (b.folded) return { lines, hits }
-  const width1 = chipWidth(columns, b.perRow)
-  ordered(b).forEach((list, g) => {
-    for (let i = 0; i < list.length; i += b.perRow) {
-      const row = list.slice(i, i + b.perRow)
-      let col = 2 + INDENT + LABEL
-      for (const t of row) {
-        hits.push({ row: lines.length, from: col, to: col + width1, target: keyFor(t.repo, t.number) })
-        col += width1 + 1
-      }
-      const chips = row.map((t) => chip(t, b.lookup(t), width1, b.selected === keyFor(t.repo, t.number), s)).join(' ')
-      lines.push(' '.repeat(2 + INDENT) + paint('dim', (i ? '' : GROUPS[g]!).padEnd(LABEL)) + chips)
-    }
-  })
-  if (b.focused) lines.push('  ' + keysFor(b).map((k) => `${s.bold(k.slice(0, k.indexOf(' ')))}${paint('dim', k.slice(k.indexOf(' ')))}`).join('   '))
+
+  const flat = ordered(b).flat()
+  // A narrow terminal or a high bandPerRow: fewer chips to a row until titles keep MIN_TITLE.
+  let per = Math.max(1, b.perRow)
+  let layout: { widths: number[]; title: number }
+  let rows: Tracked[][]
+  for (;;) {
+    rows = []
+    for (let i = 0; i < flat.length; i += per) rows.push(flat.slice(i, i + per))
+    const sizes = rows.map((r) => r.map((t) => ({ cells: cellsOf(chipRuns(t, b.lookup(t), false, Infinity)), title: b.lookup(t)?.item?.title.length ?? 0 })))
+    layout = columnsFor(sizes, W - INDENT, per > 1 ? MIN_TITLE : 1)
+    if (per === 1 || layout.widths.reduce((n, w) => n + w, 0) <= W - INDENT) break
+    per--
+  }
+  for (const r of rows) {
+    let col = INDENT
+    const runs: Run[] = [{ text: ' '.repeat(INDENT) }]
+    r.forEach((t, i) => {
+      const key = keyFor(t.repo, t.number)
+      const c = chipRuns(t, b.lookup(t), b.selected === key, layout.title)
+      hits.push({ row: lines.length, from: col, to: col + layout.widths[i]!, target: key })
+      runs.push(...c, { text: i < r.length - 1 ? ' '.repeat(Math.max(0, layout.widths[i]! - cellsOf(c))) : '' })
+      col += layout.widths[i]!
+    })
+    lines.push(draw(fit(runs, W), s))
+  }
+  lines.push(draw(fit([{ text: '  ' }, ...bottomRuns(b, W - 2)], W), s))
   return { lines, hits }
+}
+
+export function bottomLine(b: Band, width: number, s: Style): string {
+  return draw(bottomRuns(b, width), s)
+}
+
+// Room goes first from the checks' words, then the author and age, then keys
+// from the end; x and, while focused, esc go last, since they are how one gets out.
+export function bottomRuns(b: Band, width: number): Run[] {
+  const picked = b.tracked.find((t) => keyFor(t.repo, t.number) === b.selected)
+  if (!picked) return [fill(width)]
+  const item = b.lookup(picked)?.item
+  const keys = keysFor(b).filter((k) => b.focused || k !== 'esc back').map((k) => ({ key: k.slice(0, k.indexOf(' ')), label: k.slice(k.indexOf(' ') + 1) }))
+  const keysLength = () => keys.reduce((n, k, i) => n + (i ? 3 : 0) + k.key.length + 2 + k.label.length, 0)
+  const num = `#${picked.number}`
+  const words = item ? [item.author, age(item.created)].filter(Boolean).join(' · ') : ''
+  const lead = 3 + num.length + 3
+  const tail = 2
+  let checks = item ? checksWords(item.checks) : null
+  let room = width - lead - keysLength() - tail
+  const detailOf = (w: string) => (w ? 1 + w.length : 0) + (checks ? (w ? 3 : 1) + checks.text.length : 0)
+  if (checks && detailOf(words) > room) checks = checksWords(item!.checks, true)
+  let shownWords = words
+  if (detailOf(shownWords) > room) {
+    const spare = room - 1 - (checks ? 3 + checks.text.length : 0)
+    shownWords = spare >= 2 ? cut(words, spare) : ''
+  }
+  if (detailOf(shownWords) > room) checks = null
+  const keep = new Set(['x', 'esc'])
+  while (room < 0 && keys.length) {
+    const i = keys.map((k) => keep.has(k.key)).lastIndexOf(false)
+    keys.splice(i < 0 ? keys.length - 1 : i, 1)
+    room = width - lead - keysLength() - tail
+  }
+  const detail: Run[] = []
+  if (shownWords) detail.push({ text: ` ${shownWords}`, tone: 'dim' })
+  if (checks) detail.push({ text: shownWords ? ' · ' : ' ', tone: 'dim' }, checks)
+  const keyRuns: Run[] = keys.flatMap((k, i) => [...(i ? [{ text: ' · ', tone: 'dim' as Tone }] : []), { text: k.key, mark: true }, { text: `: ${k.label}`, tone: 'dim' as Tone }])
+  const runs: Run[] = [{ text: '┈┈ ', tone: 'dim' }, { text: num, tone: 'link', bold: true }, ...detail, ...(keys.length ? [{ text: ' · ', tone: 'dim' as Tone }] : []), ...keyRuns, { text: ' ' }]
+  return fit([...runs, fill(width - cellsOf(runs))], width)
 }
 
 // The chip one step from `selected` in the band's order: ↑ and ← go back, ↓, → and Tab forward.

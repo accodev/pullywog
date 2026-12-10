@@ -28,9 +28,12 @@ const checks: Record<string, boolean> = {}
 
 function bandChip(n: number): [number, number] | null {
   const lines = term.lines()
-  for (let row = 0; row < lines.length; row++) {
+  // Band rows come after the dotted top line and start one cell in, then the marker cell.
+  const top = lines.findIndex(l => l.includes('┈┈ tracked prs · '))
+  if (top < 0) return null
+  for (let row = top + 1; row < lines.length; row++) {
     const line = lines[row]
-    if (line.includes(`#${n} `) && line.startsWith('      ') && line.includes('⬤')) return [line.indexOf(`#${n}`) + 2, row + 1]
+    if (line.includes(`⬤ #${n} `) && /^ [ ▎]⬤ #/.test(line)) return [line.indexOf(`#${n}`) + 2, row + 1]
   }
   return null
 }
@@ -57,10 +60,9 @@ try {
   await term.send(`/track #${A}`)
   await sleep(500)
   term.write('\r')
-  checks['band'] = await term.wait(t => t.includes('Tracked PRs') && t.includes(`#${A}`), 40, 'band')
+  checks['band'] = await term.wait(t => t.includes('tracked prs') && t.includes(`#${A}`), 40, 'band')
   // The chip loads its title from GitHub: more than the number shows.
-  checks['chip loaded'] = await term.wait(t => t.split('\n').some(l => l.includes(`#${A} `) && !l.includes('○')
-    && (l.includes('waiting') || l.includes('needs you') || l.includes('done'))), 40, 'chip')
+  checks['chip loaded'] = await term.wait(t => t.split('\n').some(l => /^ [ ▎]⬤ #/.test(l) && l.includes(`⬤ #${A} `)), 40, 'chip')
 
   await term.send('PULLYWOG_E2E_REPLY')
   await sleep(500)
@@ -81,7 +83,7 @@ try {
 
   // Alt+A gives the band the keyboard: ↓ moves the selection, c copies, x removes, Esc goes back.
   term.write('\x1ba')
-  checks['keys'] = await term.wait(t => t.includes('x remove') && t.includes('esc back'), 15, 'keys')
+  checks['keys'] = await term.wait(t => t.includes('x: remove') && t.includes('esc: back') && !t.includes('x: x'), 15, 'keys')
   const before = selected()
   let after = before
   // ↓ stops at the last chip, ↑ at the first: whichever can move, moves.
@@ -101,12 +103,21 @@ try {
   await sleep(2000)
   term.dump('removed')
   checks['x removes the selected chip'] = after !== null && bandChip(after) === null && bandChip(after === B ? A : B) !== null
+  // Esc while a PR is still selected: the keys leave the bottom line's esc, the PR stays selected
+  // on it, and the editor takes typing again.
+  term.write('\x1b[B')
+  const reselected = await term.wait(t => t.includes('esc: back') && selected() !== null, 10, 'reselect')
   term.write('\x1b')
-  await sleep(1500)
-  checks['esc goes back'] = await term.wait(t => !t.includes('x remove'), 15, 'back')
+  const back = await term.wait(t => !t.includes('esc: back') && t.includes('x: remove'), 15, 'back')
+  term.write('zqz')
+  const typed = await term.wait(t => t.includes('zqz'), 10, 'typed')
+  term.write('\x7f\x7f\x7f')
+  await sleep(500)
+  term.dump('back')
+  checks['esc goes back'] = reselected && back && typed
 
   for (const n of [A, B]) if (bandChip(n)) await untrack(n)
-  checks['untracked'] = await term.wait(t => !t.includes('Tracked PRs'), 20, 'untracked')
+  checks['untracked'] = await term.wait(t => !t.includes('tracked prs'), 20, 'untracked')
 } finally {
   await term.stop()
 }
