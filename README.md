@@ -56,7 +56,12 @@ In Claude Code the band folds with Claude Code's own `[-]` above it, or Ctrl+X C
 
 ## Install
 
-pullywog needs the GitHub CLI, `gh`, signed in to an account that can read the repos.
+pullywog needs the GitHub CLI, `gh`, signed in to an account that can read the repos:
+
+1. Install gh: https://cli.github.com
+2. Run: `gh auth login`
+
+Until then, references show a gray `?`, and their hover card says which step is missing. pullywog picks up the change within 5 minutes, with no restart. A repo your account cannot see, or one whose org needs SSO, gets its own card: run `gh auth refresh`.
 
 ### Claude Code
 

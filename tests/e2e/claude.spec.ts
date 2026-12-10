@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { baseEnv, checkGh, ghSpy, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
+import { baseEnv, checkGh, ghSpy, pathWithoutGh, SETUP_TITLE, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
 import { startModel } from './model.ts'
 import { A, B, C, checkBand } from './claude-band.ts'
 import { checkTable, LIST } from './claude-table.ts'
@@ -111,4 +111,26 @@ try {
 }
 
 checkGh(checks, spy.calls())
+
+// Without gh: each reference draws a gray ? and its card says how to set gh up.
+const noGh = pathWithoutGh(env)
+if (noGh) {
+  const bare = new Terminal(['claude', '--plugin-dir', ROOT], ROOT, { ...env, PATH: noGh }, ROWS, COLS, 'no-gh-')
+  try {
+    await bare.wait(t => t.includes('❯'), 60, 'start')
+    await sleep(3000)
+    await bare.send('PULLYWOG_E2E_REPLY')
+    await sleep(500)
+    bare.write('\r')
+    checks['no gh: gray ? on references'] = await bare.wait(t => t.includes(`? #${A}`), 60, 'marks')
+    const at = bare.find(`? #${A}`)
+    if (at) {
+      bare.write(`\x1b[<35;${at[0] + 3};${at[1]}M`)
+      checks['no gh: setup card'] = await bare.wait(t => t.includes(SETUP_TITLE) && t.includes('1. Install gh: https://cli.github.com')
+        && t.includes('2. Run: gh auth login') && t.includes('Picked up within 5 minutes, no restart.'), 15, 'card')
+    } else checks['no gh: setup card'] = false
+  } finally {
+    await bare.stop()
+  }
+}
 report(checks)

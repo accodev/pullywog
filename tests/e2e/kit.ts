@@ -1,6 +1,6 @@
 // What claude.spec.ts and pi.spec.ts share: a pseudo-terminal, its screen, the env and the report.
 // The fake model lives in model.ts.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -170,6 +170,26 @@ export function ghSpy(env: Record<string, string>, name: string): { env: Record<
   chmodSync(join(dir, 'gh'), 0o755)
   return { env: { ...env, PATH: `${dir}${delimiter}${env.PATH ?? ''}` }, calls: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
 }
+
+// A PATH with every program but gh, as on a machine where gh was never installed: one folder of
+// links to what each PATH folder holds. gh usually sits in /usr/bin beside everything else, so
+// dropping its folder would drop the shell too. Windows: null, the run is skipped there.
+export function pathWithoutGh(env: Record<string, string>): string | null {
+  if (process.platform === 'win32') return null
+  const dir = scratch('no-gh')
+  for (const from of (env.PATH ?? '').split(delimiter)) {
+    let names: string[] = []
+    try { names = readdirSync(from) } catch { continue }
+    for (const name of names) {
+      if (name === 'gh' || existsSync(join(dir, name))) continue
+      try { symlinkSync(join(from, name), join(dir, name)) } catch {}
+    }
+  }
+  return dir
+}
+
+// The setup card's first words, the same in both agents.
+export const SETUP_TITLE = "pullywog can't read GitHub yet."
 
 // The direct path was taken: the token was read, and no query went through gh.
 export function checkGh(checks: Record<string, boolean>, calls: string[] | null) {

@@ -36,7 +36,9 @@ type Item = {
   comments?: number
 }
 // `missing`: GitHub has no PR or issue with that number, so the text was no reference after all.
-type Entry = { item?: Item; error?: string; missing?: boolean; at: number; loading: boolean }
+// `access`: GitHub could not be read at all (no gh, not signed in) or not this repo. The entry
+// keeps its last answer, but draws a gray ? and the setup card in its place.
+type Entry = { item?: Item; error?: string; missing?: boolean; access?: Access; at: number; loading: boolean }
 type Ref = { repo: string | null; number: number; label: string }
 
 // A failed fetch tries again sooner than a good one: GitHub's 5xx pages pass in seconds.
@@ -47,8 +49,10 @@ const FAST_MS = 10_000
 const SLOW_MS = 300_000
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined): number {
+function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined): number {
   if (!e) return 0
+  // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
+  if (e.access) return SLOW_MS
   if (e.error) return ERROR_TTL_MS
   if (e.missing) return Infinity
   const i = e.item
@@ -115,7 +119,7 @@ const syncClock = async ($: EngineInterface) => {
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
 function duePolls(refs: Tracked[], at: number): { repo: string; numbers: number[] }[] {
-  const lookup = (t: Tracked) => cache.get(keyFor(t.repo, t.number))
+  const lookup = (t: Tracked) => withAccess(cache.get(keyFor(t.repo, t.number)))
   const byRepo = new Map<string, Tracked[]>()
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
@@ -221,6 +225,8 @@ function loadTracked($: EngineInterface) {
       $.clock.every(FAST_MS, async () => {
         await syncClock($)
         for (const d of duePolls(tracked, now())) d.numbers.forEach((number) => want($, { repo: d.repo, number, label: '' }))
+        // Bare references wait for the folder's repo, which gh could not name while it was missing.
+        if (access && cwdRepo === null) void cwdRepoNow($)
       })
     } catch {}
     // Drop the lists idle past TRACKED_TTL_MS, and the one list 0.4 and 0.5 shared.
@@ -348,7 +354,74 @@ const keyFor = (repo: string, number: number) => `${repo.toLowerCase()}#${number
 const repoOf = (r: Ref) => r.repo ?? cwdRepo
 const entryOf = (r: Ref) => {
   const repo = repoOf(r)
-  return repo ? cache.get(keyFor(repo, r.number)) : undefined
+  return withAccess(repo ? cache.get(keyFor(repo, r.number)) : undefined)
+}
+
+// ---------- Access ----------
+
+// Why GitHub cannot be read. no-gh and signed-out hold for every repo; no-repo for one.
+type Access = 'no-gh' | 'signed-out' | 'no-repo'
+const globalAccess = (a: Access | undefined): a is 'no-gh' | 'signed-out' => a === 'no-gh' || a === 'signed-out'
+// No gh, or not signed in: every reference draws the setup card until a query gets through.
+let access: 'no-gh' | 'signed-out' | undefined
+// When asking for the folder's repo last failed for that reason: it is asked again after SLOW_MS.
+let repoFailedAt = 0
+function withAccess(e: Entry | undefined): Entry | undefined {
+  return access ? { at: 0, loading: false, ...e, access } : e
+}
+function setAccess($: EngineInterface, a: typeof access) {
+  if (a === access) return
+  access = a
+  if (!a) {
+    // A bare #123 needs the folder's repo, which gh could not name before.
+    if (cwdRepo === null && repoFailedAt) { cwdRepo = undefined; cwdRepoAsking = null; repoFailedAt = 0 }
+    // Other repos failed for the same reason: they are due again now, not in 5 minutes.
+    for (const [k, e] of cache) {
+      if (!globalAccess(e.access)) continue
+      cache.set(k, { ...e, access: undefined })
+      sched.delete(k.slice(0, k.lastIndexOf('#')))
+    }
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// What a gh run, or a direct answer in gh's shape, says about access. Observed with gh 2.x:
+// - gh missing: the spawn fails with ENOENT; a shell says `command not found`, 127.
+// - signed out: `gh auth token` exits 1 with `no oauth token found for github.com`; `gh api` exits 4
+//   with `To get started with GitHub CLI, please run:  gh auth login`.
+// - repo unreadable: GraphQL `NOT_FOUND` on `repository` itself (a number inside it is only missing),
+//   or an error naming SAML or SSO enforcement.
+function classifyAccess(out: { stdout: string; stderr: string; exitCode: number }): Access | undefined {
+  if (out.exitCode !== 0) {
+    if (out.exitCode === 127 || /ENOENT|command not found|is not recognized as|No such file or directory/i.test(out.stderr)) return 'no-gh'
+    if (out.exitCode === 4 || /gh auth login|no oauth token/i.test(out.stderr)) return 'signed-out'
+  }
+  try {
+    const body = JSON.parse(out.stdout || '{}') as { errors?: { type?: string; path?: unknown[]; message?: string }[] }
+    for (const e of body.errors ?? []) {
+      if (e.type === 'NOT_FOUND' && e.path?.length === 1 && e.path[0] === 'repository') return 'no-repo'
+      if (/SAML|\bSSO\b/.test(e.message ?? '')) return 'no-repo'
+    }
+  } catch {}
+  return undefined
+}
+
+// The setup card, the same words in both agents. `accent` marks what to type.
+type CardRun = { text: string; tone?: 'link' | 'accent'; href?: string }
+function accessLines(a: Access, repo: string): CardRun[][] {
+  const later = [{ text: 'Picked up within 5 minutes, no restart.' }]
+  if (a === 'no-gh') return [
+    [{ text: "pullywog can't read GitHub yet." }],
+    [{ text: '1. Install gh: ' }, { text: 'https://cli.github.com', tone: 'link', href: 'https://cli.github.com' }],
+    [{ text: '2. Run: ' }, { text: 'gh auth login', tone: 'accent' }],
+    later,
+  ]
+  if (a === 'signed-out') return [[{ text: "pullywog can't read GitHub yet." }], [{ text: 'Run: ' }, { text: 'gh auth login', tone: 'accent' }], later]
+  return [
+    [{ text: `gh cannot read ${repo}.` }],
+    [{ text: 'Check that your account can see it, or run' }],
+    [{ text: 'gh auth refresh', tone: 'accent' }, { text: ' if the org needs SSO.' }],
+  ]
 }
 
 // ---------- Finding references ----------
@@ -480,13 +553,22 @@ function askCwdRepo($: EngineInterface) {
 async function cwdRepoNow($: EngineInterface): Promise<string | null> {
   // No folder to read (a host without it): gh runs in the session's own, as before.
   const dir = await $.session.cwd().catch(() => '')
-  if (dir === cwdRepoDir && cwdRepo !== undefined) return cwdRepo
+  if (dir === cwdRepoDir && cwdRepo === null && access && now() - repoFailedAt >= SLOW_MS) cwdRepoAsking = null
+  else if (dir === cwdRepoDir && cwdRepo !== undefined) return cwdRepo
   if (dir === cwdRepoDir && cwdRepoAsking) return cwdRepoAsking
   cwdRepoDir = dir
   cwdRepo = undefined
   const asking = $.process.run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { ...(dir ? { cwd: dir } : {}), timeoutMs: 15_000 })
-    .then((out) => (out.exitCode === 0 && out.stdout.trim() ? out.stdout.trim() : null))
-    .catch(() => null)
+    .then((out) => {
+      const a = classifyAccess({ stdout: out.stdout, stderr: out.stderr, exitCode: out.exitCode ?? -1 })
+      if (globalAccess(a)) { repoFailedAt = now(); setAccess($, a) }
+      return out.exitCode === 0 && out.stdout.trim() ? out.stdout.trim() : null
+    })
+    .catch((err) => {
+      const a = classifyAccess({ stdout: '', stderr: String(err), exitCode: -1 })
+      if (globalAccess(a)) { repoFailedAt = now(); setAccess($, a) }
+      return null
+    })
     .then((repo) => {
       if (cwdRepoDir === dir) cwdRepo = repo
       $.ui.invalidate('ui.render')
@@ -668,8 +750,17 @@ async function fetchChunk($: EngineInterface, repo: string, numbers: number[], a
   // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
   const failOne = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error })
   const fail = (error: string) => (numbers.forEach((n) => failOne(n, error)), false)
+  // Not a failure to back off from: the entries' own delay holds the repo at 5 minutes.
+  const denied = (a: Access) => {
+    if (globalAccess(a)) setAccess($, a)
+    for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error: undefined, access: a })
+    return true
+  }
   try {
     const out = await graphql($, query)
+    // A rate-limit park is GitHub asking for patience, not a setup step: it keeps its own message.
+    const a = out.limited ? undefined : classifyAccess(out)
+    if (a) return denied(a)
     if (out.limited && out.exitCode !== 0) return fail(out.stderr)
     const read = readGh<{ data?: { viewer?: { login: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.exitCode)
     if ('error' in read) return fail(read.error)
@@ -677,6 +768,7 @@ async function fetchChunk($: EngineInterface, repo: string, numbers: number[], a
     viewer = body.data?.viewer?.login ?? viewer
     const found = body.data?.repository
     const errors = body.errors ?? []
+    if (found) setAccess($, undefined)
     if (!found) return fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.exitCode}`})`)
     // Only a NOT_FOUND on a number's own alias makes it no reference: a null from a timeout on a
     // large statusCheckRollup, or SAML, is a failure to retry.
@@ -693,6 +785,9 @@ async function fetchChunk($: EngineInterface, repo: string, numbers: number[], a
     }
     return clean
   } catch (err) {
+    // An older build's $.process.run may throw where gh cannot start.
+    const a = classifyAccess({ stdout: '', stderr: String(err), exitCode: -1 })
+    if (a) return denied(a)
     return fail(String(err))
   }
 }
@@ -910,6 +1005,10 @@ export const register: Register = (on, options) => {
         children: [edge(), ...rows.flatMap((r) => fill(r)), edge()],
       })
 
+    // The setup card: what to install or run before pullywog can read GitHub.
+    const accessCard = (a: Access, repo: string) =>
+      popup(accessLines(a, repo).map((row) => row.map((r) => seg(r.text, r.tone === 'link' ? C.link : r.tone === 'accent' ? 'suggestion' : undefined, r.href ? { href: r.href } : {}))))
+
     const card = (item: Item) =>
       popup([
         [seg(` ${STATE_WORD[item.state] ?? item.state} `, 'ansi256(0)', { backgroundColor: color(item), bold: true }), seg('  '), linked(item.repo, `https://github.com/${item.repo}`, C.dim), seg(' '), linked(`#${item.number}`, item.url, C.dim)],
@@ -955,7 +1054,7 @@ export const register: Register = (on, options) => {
       const item = entry?.item
       // A gray filled dot is a draft; loading is hollow and a failed lookup a cross, so neither reads as a state.
       // Gray when GitHub did not answer: a dot keeps the last state it knew, an x had none.
-      const dot = item ? span(`${DOT} `, entry?.error ? C.dim : color(item)) : span(entry?.error ? 'x ' : '○ ', C.dim)
+      const dot = entry?.access ? span('? ', C.dim) : item ? span(`${DOT} `, entry?.error ? C.dim : color(item)) : span(entry?.error ? 'x ' : '○ ', C.dim)
       const label = item
         ? Markdown({
             key: `${id}-link-${serial}`, text: `[${ref.label}](${item.url})`,
@@ -963,7 +1062,8 @@ export const register: Register = (on, options) => {
             ...(band ? { pressableLinks: [item.url], onLinkPress: () => track($, item.repo, item.number) } : {}),
           })
         : span(ref.label, C.link, { underline: true })
-      const pop = item ? [style === 'github' ? githubCard(item) : card(item)] : entry?.error ? [popup([[seg(entry.error, C.closed)]])] : []
+      const pop = entry?.access ? [accessCard(entry.access, repoOf(ref) ?? 'this repo')]
+        : item ? [style === 'github' ? githubCard(item) : card(item)] : entry?.error ? [popup([[seg(entry.error, C.closed)]])] : []
       return Box({ key: `${id}-ref-${serial++}`, flexShrink: 0, children: [dot, label, ...pop] })
     }
 
@@ -1189,11 +1289,11 @@ export const register: Register = (on, options) => {
 
     const chipRuns = (t: Tracked, room = Infinity): Run[] => {
       const key = keyFor(t.repo, t.number)
-      const entry = cache.get(key)
+      const entry = withAccess(cache.get(key))
       const item = entry?.item
       const runs: Run[] = [selected === key ? { text: '▎', color: 'suggestion' } : { text: ' ' }]
-      if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
-      else runs.push({ text: `${DOT} `, color: entry?.error ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
+      if (!item) runs.push({ text: `${entry?.access ? '?' : entry?.error ? '×' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
+      else runs.push({ text: entry?.access ? '? ' : `${DOT} `, color: entry?.error || entry?.access ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
       // After the title, so a cut title keeps it; its cells count in the chip's width.
       const hint = item && mergeHint(item, viewer)
       if (hint) runs.push({ text: ' ⇡', color: HINT_COLOR[hint], bold: true })

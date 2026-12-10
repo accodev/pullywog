@@ -34,7 +34,9 @@ export type Item = {
   threads?: { path: string; line: number | null }[]
   comments?: number
 }
-export type Entry = { item?: Item; error?: string; missing?: boolean; at: number; loading: boolean }
+// `access`: GitHub could not be read at all (no gh, not signed in) or not this repo. The entry
+// keeps its last answer, but draws a gray ? and the setup card in its place.
+export type Entry = { item?: Item; error?: string; missing?: boolean; access?: Access; at: number; loading: boolean }
 export type Ref = { repo: string | null; number: number }
 export type Tracked = { repo: string; number: number }
 export type SavedList = { at: number; items: Tracked[] }
@@ -47,8 +49,10 @@ export const FAST_MS = 10_000
 export const SLOW_MS = 300_000
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined): number {
+export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined): number {
   if (!e) return 0
+  // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
+  if (e.access) return SLOW_MS
   if (e.error) return ERROR_TTL_MS
   if (e.missing) return Infinity
   const i = e.item
@@ -60,20 +64,20 @@ export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefi
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
+export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
 // wait, so such a repo drifts to the settled rate, and the first change brings it back to 10 s.
 export type Sched = { at: number; delay: number; print: string; errors: number }
-const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined) => {
+const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined) => {
   const i = e?.item
   if (!i) return e?.missing ? 'missing' : '?'
   return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review, i.updated].join(':')
 }
-export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => entries.map(printOne).join(' ')
+export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => entries.map(printOne).join(' ')
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
-export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[], failed: boolean, at: number): Sched {
+export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number): Sched {
   if (failed) {
     const errors = (prev?.errors ?? 0) + 1
     return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
@@ -126,6 +130,49 @@ export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefi
 }
 
 // ---------- Asking GitHub ----------
+
+// Why GitHub cannot be read. no-gh and signed-out hold for every repo; no-repo for one.
+export type Access = 'no-gh' | 'signed-out' | 'no-repo'
+export const globalAccess = (a: Access | undefined): a is 'no-gh' | 'signed-out' => a === 'no-gh' || a === 'signed-out'
+
+// What a gh run, or a direct answer in gh's shape, says about access. Observed with gh 2.x:
+// - gh missing: Node's spawn reports ENOENT (Pi's run gives code -1); a shell says `command not found`, 127.
+// - signed out: `gh auth token` exits 1 with `no oauth token found for github.com`; `gh api` exits 4
+//   with `To get started with GitHub CLI, please run:  gh auth login`.
+// - repo unreadable: GraphQL `NOT_FOUND` on `repository` itself (a number inside it is only missing),
+//   or an error naming SAML or SSO enforcement.
+export function classifyAccess(out: RunOut): Access | undefined {
+  if (out.code !== 0) {
+    if (out.code === 127 || /ENOENT|command not found|is not recognized as|No such file or directory/i.test(out.stderr)) return 'no-gh'
+    if (out.code === 4 || /gh auth login|no oauth token/i.test(out.stderr)) return 'signed-out'
+  }
+  try {
+    const body = JSON.parse(out.stdout || '{}') as { errors?: { type?: string; path?: unknown[]; message?: string }[] }
+    for (const e of body.errors ?? []) {
+      if (e.type === 'NOT_FOUND' && e.path?.length === 1 && e.path[0] === 'repository') return 'no-repo'
+      if (/SAML|\bSSO\b/.test(e.message ?? '')) return 'no-repo'
+    }
+  } catch {}
+  return undefined
+}
+
+// The setup card, the same words in both agents. `accent` marks what to type.
+export type CardRun = { text: string; tone?: 'link' | 'accent'; href?: string }
+export function accessLines(a: Access, repo: string): CardRun[][] {
+  const later = [{ text: 'Picked up within 5 minutes, no restart.' }]
+  if (a === 'no-gh') return [
+    [{ text: "pullywog can't read GitHub yet." }],
+    [{ text: '1. Install gh: ' }, { text: 'https://cli.github.com', tone: 'link', href: 'https://cli.github.com' }],
+    [{ text: '2. Run: ' }, { text: 'gh auth login', tone: 'accent' }],
+    later,
+  ]
+  if (a === 'signed-out') return [[{ text: "pullywog can't read GitHub yet." }], [{ text: 'Run: ' }, { text: 'gh auth login', tone: 'accent' }], later]
+  return [
+    [{ text: `gh cannot read ${repo}.` }],
+    [{ text: 'Check that your account can see it, or run' }],
+    [{ text: 'gh auth refresh', tone: 'accent' }, { text: ' if the org needs SSO.' }],
+  ]
+}
 
 // `limited`: GitHub's rate limit holds every request until then.
 export type RunOut = { stdout: string; stderr: string; code: number; limited?: number }
@@ -264,7 +311,7 @@ export function findRefs(md: string): Found[] {
 }
 
 // The 16 palette slots, as the Claude Code mod draws them: a terminal theme recolors them.
-export const SGR = { open: 32, merged: 35, closed: 31, draft: 90, warn: 33, link: 34, dim: 90, code: 36, black: 30 } as const
+export const SGR = { open: 32, merged: 35, closed: 31, draft: 90, warn: 33, link: 34, dim: 90, code: 36, black: 30, accent: 94 } as const
 export type Tone = keyof typeof SGR
 export const paint = (tone: Tone, text: string) => `\x1b[${SGR[tone]}m${text}\x1b[39m`
 const STATE_TONE: Record<string, Tone> = { OPEN: 'open', DRAFT: 'draft', MERGED: 'merged', CLOSED: 'closed', COMPLETED: 'merged', NOT_PLANNED: 'draft' }
@@ -283,7 +330,7 @@ export function decorate(md: string, lookup: (r: Ref) => Entry | undefined): str
     if (!entry || entry.missing) continue
     const item = entry.item
     // Gray when GitHub did not answer: a dot keeps the last state it knew, an x had none.
-    const dot = item ? paint(entry.error ? 'dim' : toneOf(item), DOT) : paint('dim', entry.error ? 'x' : '○')
+    const dot = entry.access ? paint('dim', '?') : item ? paint(entry.error ? 'dim' : toneOf(item), DOT) : paint('dim', entry.error ? 'x' : '○')
     const text = f.url ? `${f.repo}#${f.number}` : md.slice(f.start, f.end)
     out += md.slice(at, f.start) + `${dot} ${paint('link', text)}`
     at = f.end
@@ -296,7 +343,7 @@ export function decorate(md: string, lookup: (r: Ref) => Entry | undefined): str
 export function refAt(line: string, col: number): Ref | null {
   // One character per cell, so string offsets are columns.
   const text = plainCells(line).join('')
-  for (const m of text.matchAll(/(?:⬤|○|x) ((?:([\w.-]+\/[\w.-]+))?#(\d+))\b/g)) {
+  for (const m of text.matchAll(/(?:⬤|○|x|\?) ((?:([\w.-]+\/[\w.-]+))?#(\d+))\b/g)) {
     if (col >= m.index! && col < m.index! + m[0].length) return { repo: m[2] ?? null, number: Number(m[3]) }
   }
   return null
@@ -523,8 +570,8 @@ const HINT_TONE = { ready: 'open', unstable: 'warn' } as const
 function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number, viewer = ''): Run[] {
   const item = entry?.item
   const runs: Run[] = [selected ? { text: '▎', mark: true } : { text: ' ' }]
-  if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
-  else runs.push({ text: `${DOT} `, tone: entry?.error ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
+  if (!item) runs.push({ text: `${entry?.access ? '?' : entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
+  else runs.push({ text: entry?.access ? '? ' : `${DOT} `, tone: entry?.error || entry?.access ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
   // After the title, so a cut title keeps it; its cells count in the chip's width.
   const hint = item && mergeHint(item, viewer)
   if (hint) runs.push({ text: ' ⇡', tone: HINT_TONE[hint], bold: true })
