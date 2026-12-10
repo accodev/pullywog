@@ -17,7 +17,7 @@ Every `#1234`, `owner/repo#1234` or GitHub link in a reply gets a dot in the sta
 
 Hover a reference to open its card. The card shows the state, title, author, size, checks, reviews and open threads, and Ctrl+click opens any link in it.
 
-The details come from one `gh api graphql` call per repo, cached for 60 seconds.
+The details come from one GraphQL query per repo, sent straight to GitHub with the token `gh auth token` gives (kept in memory only), or through `gh api graphql` when there is no token. pullywog checks every 10 seconds while a PR's checks run, its mergeability is unknown or a review is requested, and every 5 minutes otherwise. A merged PR is not checked again.
 
 ## Tracking PRs
 

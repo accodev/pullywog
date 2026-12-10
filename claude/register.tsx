@@ -37,10 +37,50 @@ type Item = {
 type Entry = { item?: Item; error?: string; missing?: boolean; at: number; loading: boolean }
 type Ref = { repo: string | null; number: number; label: string }
 
-const TTL_MS = 60_000
 // A failed fetch tries again sooner than a good one: GitHub's 5xx pages pass in seconds.
 const ERROR_TTL_MS = 10_000
-const fresh = (e: { at: number; loading: boolean; error?: string } | undefined, now = Date.now()) => !!e && (e.loading || now - e.at < (e.error ? ERROR_TTL_MS : TTL_MS))
+// Checks, mergeability and review requests change within seconds of a push; a settled PR can wait
+// minutes. Each fetch costs a request against the user's rate limit.
+const FAST_MS = 10_000
+const SLOW_MS = 300_000
+
+// How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
+function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined): number {
+  if (!e) return 0
+  if (e.error) return ERROR_TTL_MS
+  if (e.missing) return Infinity
+  const i = e.item
+  if (!i) return 0
+  if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
+  const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
+  // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
+  if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
+  return SLOW_MS
+}
+// One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
+const pollDelay = (entries: (Entry | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
+const fresh = (e: Entry | undefined, now = Date.now()) => !!e && (e.loading || now - e.at < entryDelay(e))
+
+// The repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
+// A repo seen for the first time was just fetched on sight, so its clock starts now.
+function duePolls(refs: Tracked[], polledAt: Map<string, number>, now: number): { repo: string; numbers: number[] }[] {
+  const lookup = (t: Tracked) => cache.get(keyFor(t.repo, t.number))
+  const byRepo = new Map<string, Tracked[]>()
+  for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
+  const due: { repo: string; numbers: number[] }[] = []
+  for (const [repo, list] of byRepo) {
+    const live = list.filter((t) => entryDelay(lookup(t)) < Infinity && !lookup(t)?.loading)
+    if (!live.length) continue
+    const last = polledAt.get(repo)
+    if (last === undefined) { polledAt.set(repo, now); continue }
+    if (now - last < pollDelay(live.map(lookup))) continue
+    polledAt.set(repo, now)
+    due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
+  }
+  for (const repo of polledAt.keys()) if (!byRepo.has(repo)) polledAt.delete(repo)
+  return due
+}
+const polledAt = new Map<string, number>()
 
 // On a GitHub 5xx, gh prints the HTML error page on stdout and `HTTP 502` on stderr: name the
 // failure from stderr and never show the page or the JSON parser's complaint about it.
@@ -126,15 +166,12 @@ function loadTracked($: EngineInterface) {
     if (shareTracked) $.clock.every(SHARED_READ_MS, () => { listReadAt = 0; rereadTracked($) })
     // want runs only when the band draws, and an idle session draws nothing: without a timer its
     // chips keep a stale answer, such as the UNKNOWN GitHub gives before it has worked out whether
-    // a PR can merge. The timer ages each entry, so the next want asks again.
+    // a PR can merge. The timer ticks at the fast rate and asks only the repos whose turn has come.
     try {
-      $.clock.every(TTL_MS, () => {
-        for (const t of tracked) {
-          const key = keyFor(t.repo, t.number)
-          const hit = cache.get(key)
-          if (hit && !hit.loading) cache.set(key, { ...hit, at: 0 })
-          want($, { repo: t.repo, number: t.number, label: '' })
-        }
+      $.clock.every(FAST_MS, async () => {
+        let now = Date.now()
+        try { now = await $.clock.now() } catch {}
+        for (const d of duePolls(tracked, polledAt, now)) d.numbers.forEach((number) => want($, { repo: d.repo, number, label: '' }, true))
       })
     } catch {}
     // Drop the lists idle past TRACKED_TTL_MS, and the one list 0.4 and 0.5 shared.
@@ -410,13 +447,13 @@ async function cwdRepoNow($: EngineInterface): Promise<string | null> {
   return asking
 }
 
-function want($: EngineInterface, ref: Ref) {
+function want($: EngineInterface, ref: Ref, force = false) {
   const repo = repoOf(ref)
   if (repo === undefined) return askCwdRepo($)
   if (repo === null) return
   const key = keyFor(repo, ref.number)
   const hit = cache.get(key)
-  if (fresh(hit)) return
+  if (hit?.loading || (!force && fresh(hit))) return
   cache.set(key, { ...hit, at: Date.now(), loading: true })
   const numbers = queue.get(repo) ?? new Set<number>()
   queue.set(repo, numbers.add(ref.number))
@@ -451,15 +488,58 @@ async function flush($: EngineInterface) {
   $.ui.invalidate('ui.render')
 }
 
+// The token from `gh auth token`, read once per session and kept in memory only: never in the
+// store, a log, an error or a toast. null: none, so every query goes through gh.
+let token: Promise<string | null> | undefined
+const GRAPHQL_URL = 'https://api.github.com/graphql'
+const readToken = ($: EngineInterface) => $.process.run(['gh', 'auth', 'token'], { timeoutMs: 15_000 })
+  .then((o) => (o.exitCode === 0 && o.stdout.trim() ? o.stdout.trim() : null), () => null)
+
+// A gh spawn costs about 40 ms of CPU per poll; $.http keeps the connection to GitHub and costs a
+// fraction. gh stays the fallback: an older build without $.http, no token, or one GitHub refuses.
+// Answers come back in gh's shape (body on stdout, status on stderr) so one reader handles both.
+async function graphql($: EngineInterface, query: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  // The query goes in on stdin: about 900 characters a PR, so a batch of 40 (36,000) passes
+  // Windows' 32,767-character command line, and gh would not start.
+  const viaGh = async () => {
+    const out = await $.process.run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query }), timeoutMs: 20_000 })
+    return { stdout: out.stdout, stderr: out.stderr, exitCode: out.exitCode ?? -1 }
+  }
+  const direct = async (t: string) => {
+    const res = await $.http.fetch(GRAPHQL_URL, {
+      method: 'POST', timeoutMs: 20_000, body: JSON.stringify({ query }),
+      headers: { Authorization: `bearer ${t}`, 'User-Agent': 'pullywog', 'Content-Type': 'application/json' },
+    })
+    let why = ''
+    try { why = String((JSON.parse(res.text) as { message?: string }).message ?? '') } catch {}
+    return { status: res.status, out: { stdout: res.text, stderr: res.ok ? '' : `HTTP ${res.status}${why ? `: ${why}` : ''}`, exitCode: res.ok ? 0 : 1 } }
+  }
+  token ??= readToken($)
+  let t = await token
+  if (!t) return viaGh()
+  try {
+    let r = await direct(t)
+    if (r.status === 401) {
+      // A token refreshed or revoked since: gh has the current one.
+      token = readToken($)
+      t = await token
+      if (!t) return viaGh()
+      r = await direct(t)
+      if (r.status === 401) return viaGh()
+    }
+    return r.out
+  } catch {
+    return viaGh()
+  }
+}
+
 async function fetchChunk($: EngineInterface, repo: string, numbers: number[]) {
   const [owner, name] = repo.split('/')
   const query = `query { viewer { login } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
   // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
   const fail = (error: string) => numbers.forEach((n) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error }))
   try {
-    // The query goes in on stdin: about 900 characters a PR, so a batch of 40 (36,000) passes
-    // Windows' 32,767-character command line, and gh would not start.
-    const out = await $.process.run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query }), timeoutMs: 20_000 })
+    const out = await graphql($, query)
     const read = readGh<{ data?: { viewer?: { login: string }; repository?: Record<string, Raw | null> | null }; errors?: { message: string }[] }>(out.stdout, out.stderr, out.exitCode)
     if ('error' in read) return fail(read.error)
     const body = read.body

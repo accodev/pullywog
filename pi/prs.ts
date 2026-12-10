@@ -37,10 +37,91 @@ export type Ref = { repo: string | null; number: number }
 export type Tracked = { repo: string; number: number }
 export type SavedList = { at: number; items: Tracked[] }
 
-export const TTL_MS = 60_000
 // A failed fetch tries again sooner than a good one: GitHub's 5xx pages pass in seconds.
 export const ERROR_TTL_MS = 10_000
-export const fresh = (e: { at: number; loading: boolean; error?: string } | undefined, now = Date.now()) => !!e && (e.loading || now - e.at < (e.error ? ERROR_TTL_MS : TTL_MS))
+// Checks, mergeability and review requests change within seconds of a push; a settled PR can wait
+// minutes. Each fetch costs a request against the user's rate limit.
+export const FAST_MS = 10_000
+export const SLOW_MS = 300_000
+
+// How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
+export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing'> | undefined): number {
+  if (!e) return 0
+  if (e.error) return ERROR_TTL_MS
+  if (e.missing) return Infinity
+  const i = e.item
+  if (!i) return 0
+  if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
+  const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
+  // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
+  if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
+  return SLOW_MS
+}
+// One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
+export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing'> | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
+export const fresh = (e: Entry | undefined, now = Date.now()) => !!e && (e.loading || now - e.at < entryDelay(e))
+
+// The repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
+// A repo seen for the first time was just fetched on sight, so its clock starts now.
+export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, polledAt: Map<string, number>, now: number): { repo: string; numbers: number[] }[] {
+  const byRepo = new Map<string, Tracked[]>()
+  for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
+  const due: { repo: string; numbers: number[] }[] = []
+  for (const [repo, list] of byRepo) {
+    const live = list.filter((t) => entryDelay(lookup(t)) < Infinity && !lookup(t)?.loading)
+    if (!live.length) continue
+    const last = polledAt.get(repo)
+    if (last === undefined) { polledAt.set(repo, now); continue }
+    if (now - last < pollDelay(live.map(lookup))) continue
+    polledAt.set(repo, now)
+    due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
+  }
+  for (const repo of polledAt.keys()) if (!byRepo.has(repo)) polledAt.delete(repo)
+  return due
+}
+
+// ---------- Asking GitHub ----------
+
+export type RunOut = { stdout: string; stderr: string; code: number }
+export type Runner = (argv: string[], init?: { stdin?: string; timeoutMs?: number }) => Promise<RunOut>
+export type Fetcher = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; ok: boolean; text: string }>
+export const GRAPHQL_URL = 'https://api.github.com/graphql'
+
+// A gh spawn costs about 40 ms of CPU per poll; a request on a kept-alive connection costs a
+// fraction. The token is read once from gh and lives only in this closure: never stored, logged or
+// put in an error. gh stays the fallback, for a host without fetch, no token, or a token GitHub refuses.
+export function githubClient(run: Runner, fetcher: Fetcher | undefined) {
+  let token: Promise<string | null> | undefined
+  const readToken = () => run(['gh', 'auth', 'token'], { timeoutMs: 15_000 }).then((o) => (o.code === 0 && o.stdout.trim() ? o.stdout.trim() : null), () => null)
+  const viaGh = (query: string) => run(['gh', 'api', 'graphql', '--input', '-'], { stdin: JSON.stringify({ query }) })
+  const direct = async (t: string, query: string) => {
+    const res = await fetcher!(GRAPHQL_URL, { method: 'POST', headers: { Authorization: `bearer ${t}`, 'User-Agent': 'pullywog', 'Content-Type': 'application/json' }, body: JSON.stringify({ query }) })
+    let why = ''
+    try { why = String((JSON.parse(res.text) as { message?: string }).message ?? '') } catch {}
+    // The shape gh gives, so one reader handles both: the body on stdout, the status on stderr.
+    return { status: res.status, out: { stdout: res.text, stderr: res.ok ? '' : `HTTP ${res.status}${why ? `: ${why}` : ''}`, code: res.ok ? 0 : 1 } }
+  }
+  return async (query: string): Promise<RunOut> => {
+    if (!fetcher) return viaGh(query)
+    token ??= readToken()
+    let t = await token
+    if (!t) return viaGh(query)
+    try {
+      let r = await direct(t, query)
+      if (r.status === 401) {
+        // A token refreshed or revoked since: gh has the current one.
+        token = readToken()
+        t = await token
+        if (!t) return viaGh(query)
+        r = await direct(t, query)
+        if (r.status === 401) return viaGh(query)
+      }
+      return r.out
+    } catch {
+      return viaGh(query)
+    }
+  }
+}
 
 // On a GitHub 5xx, gh prints the HTML error page on stdout and `HTTP 502` on stderr: name the
 // failure from stderr and never show the page or the JSON parser's complaint about it.

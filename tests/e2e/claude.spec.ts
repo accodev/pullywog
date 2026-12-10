@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { baseEnv, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
+import { baseEnv, checkGh, ghSpy, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
 import { startModel } from './model.ts'
 import { A, B, C, checkBand } from './claude-band.ts'
 import { checkTable, LIST } from './claude-table.ts'
@@ -42,7 +42,8 @@ const gh = (...args: string[]): string => {
 const viewer = gh('api', 'user', '--jq', '.login')
 const author = gh('pr', 'view', String(A), '--repo', REPO, '--json', 'author', '--jq', '.author.login')
 
-const term = new Terminal(['claude', '--plugin-dir', ROOT], ROOT, env, ROWS, COLS)
+const spy = ghSpy(env, 'claude-')
+const term = new Terminal(['claude', '--plugin-dir', ROOT], ROOT, spy.env, ROWS, COLS)
 const checks: Record<string, boolean> = {}
 
 // The card is the rectangle of cells filled with its gray (ansi256 236): every cell in it is filled,
@@ -109,4 +110,5 @@ try {
   await term.stop()
 }
 
+checkGh(checks, spy.calls())
 report(checks)

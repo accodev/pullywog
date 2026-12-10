@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  withTracked, withoutTracked, fresh, readGh, TRACKED_TTL_MS, TTL_MS, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
+  withTracked, withoutTracked, fresh, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, duePolls, entryDelay, githubClient, pollDelay, type Fetcher, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
 } from './prs.ts'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -316,14 +316,111 @@ test('names a GitHub error page from gh\'s stderr, never the JSON parse error', 
   assert.deepEqual(readGh('{"data":{}}', '', 0), { body: { data: {} } })
 })
 
-test('retries a failed fetch after 10 seconds and a good one after the TTL', () => {
+test('retries a failed fetch after 10 seconds; a good answer holds as long as its PR is settled', () => {
   const now = 1_000_000
   assert.equal(fresh({ at: now - 11_000, loading: false, error: 'x' }, now), false)
   assert.equal(fresh({ at: now - 9_000, loading: false, error: 'x' }, now), true)
-  assert.equal(fresh({ at: now - 11_000, loading: false }, now), true)
-  assert.equal(fresh({ at: now - TTL_MS - 1, loading: false }, now), false)
+  const settled = item({ checks: { ok: 4, failed: 0, pending: 0, total: 4 }, mergeState: 'CLEAN' })
+  assert.equal(fresh({ at: now - 60_000, loading: false, item: settled }, now), true)
+  assert.equal(fresh({ at: now - SLOW_MS - 1, loading: false, item: settled }, now), false)
   assert.equal(fresh({ at: 0, loading: true }, now), true)
   assert.equal(fresh(undefined, now), false)
+})
+
+test('pollDelay: 10 s while a PR is busy, 5 min once settled, never for a merged one', () => {
+  const at = { at: 0, loading: false }
+  const e = (over: Partial<Item>) => ({ ...at, item: item({ checks: { ok: 1, failed: 0, pending: 0, total: 1 }, review: 'APPROVED', mergeState: 'CLEAN', ...over }) })
+  assert.equal(entryDelay(e({})), SLOW_MS)
+  assert.equal(entryDelay(e({ checks: { ok: 1, failed: 0, pending: 1, total: 2 } })), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: 'UNKNOWN' })), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: undefined })), SLOW_MS)
+  assert.equal(entryDelay(e({ review: 'REVIEW_REQUIRED' })), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'DRAFT', mergeState: 'UNKNOWN' })), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'MERGED', mergeState: 'UNKNOWN' })), Infinity)
+  assert.equal(entryDelay(e({ state: 'CLOSED', mergeState: 'UNKNOWN' })), SLOW_MS)
+  assert.equal(entryDelay(e({ kind: 'issue', review: 'REVIEW_REQUIRED' })), SLOW_MS)
+  assert.equal(entryDelay({ ...at, error: 'x' }), ERROR_TTL_MS)
+  assert.equal(entryDelay({ ...at, missing: true }), Infinity)
+  assert.equal(pollDelay([e({}), e({ mergeState: 'UNKNOWN' }), e({ state: 'MERGED' })]), FAST_MS)
+  assert.equal(pollDelay([e({}), e({ state: 'MERGED' })]), SLOW_MS)
+  assert.equal(pollDelay([e({ state: 'MERGED' })]), Infinity)
+})
+
+test('duePolls asks a busy repo every 10 s, a settled one every 5 min, and never a merged PR', () => {
+  const entries = new Map<string, Entry>([
+    ['busy#1', { at: 0, loading: false, item: item({ number: 1, mergeState: 'UNKNOWN' }) }],
+    ['busy#2', { at: 0, loading: false, item: item({ number: 2, state: 'MERGED' }) }],
+    ['calm#3', { at: 0, loading: false, item: item({ number: 3, checks: undefined, review: 'APPROVED', mergeState: 'CLEAN' }) }],
+    ['gone#4', { at: 0, loading: false, item: item({ number: 4, state: 'MERGED' }) }],
+  ])
+  const refs = [{ repo: 'busy', number: 1 }, { repo: 'busy', number: 2 }, { repo: 'calm', number: 3 }, { repo: 'gone', number: 4 }]
+  const lookup = (t: Tracked) => entries.get(`${t.repo}#${t.number}`)
+  const polled = new Map<string, number>()
+  // The first tick only starts each repo's clock: they were fetched on sight.
+  assert.deepEqual(duePolls(refs, lookup, polled, 0), [])
+  assert.deepEqual(duePolls(refs, lookup, polled, FAST_MS), [{ repo: 'busy', numbers: [1] }])
+  assert.deepEqual(duePolls(refs, lookup, polled, FAST_MS + 5_000), [])
+  assert.deepEqual(duePolls(refs, lookup, polled, 2 * FAST_MS), [{ repo: 'busy', numbers: [1] }])
+  assert.deepEqual(duePolls(refs, lookup, polled, SLOW_MS).map((d) => d.repo), ['busy', 'calm'])
+  assert.equal(polled.has('gone'), false)
+  // A repo no longer referenced is forgotten.
+  duePolls(refs.slice(2, 3), lookup, polled, SLOW_MS + 1)
+  assert.deepEqual([...polled.keys()], ['calm'])
+})
+
+test('githubClient reads the token once, sends it only to GitHub, re-reads it on 401, and falls back to gh', async () => {
+  const runs: string[][] = []
+  let tokens = ['t-one', 't-two']
+  const ghBody = '{"data":{"viewer":{"login":"from-gh"}}}'
+  const run: Runner = async (argv) => {
+    runs.push(argv)
+    if (argv[1] === 'auth') return { code: tokens.length ? 0 : 1, stdout: tokens.length ? `${tokens.shift()}\n` : '', stderr: '' }
+    return { code: 0, stdout: ghBody, stderr: '' }
+  }
+  const sent: { url: string; auth?: string }[] = []
+  let status = 200
+  const fetcher: Fetcher = async (url, init) => {
+    sent.push({ url, auth: init.headers.Authorization })
+    assert.equal(init.headers['User-Agent'], 'pullywog')
+    assert.deepEqual(JSON.parse(init.body), { query: 'q' })
+    return status === 200 ? { status, ok: true, text: '{"data":{}}' } : { status, ok: false, text: '{"message":"Bad credentials"}' }
+  }
+  const gql = githubClient(run, fetcher)
+  assert.deepEqual(await gql('q'), { stdout: '{"data":{}}', stderr: '', code: 0 })
+  await gql('q')
+  assert.equal(runs.filter((r) => r[1] === 'auth').length, 1)
+  assert.deepEqual(sent.map((s) => [s.url, s.auth]), [[GRAPHQL_URL, 'bearer t-one'], [GRAPHQL_URL, 'bearer t-one']])
+  // 401: read once more, retry once with the new token; a second 401 goes through gh.
+  status = 401
+  const out = await gql('q')
+  assert.deepEqual(sent.slice(2).map((s) => s.auth), ['bearer t-one', 'bearer t-two'])
+  assert.equal(out.stdout, ghBody)
+  assert.equal(runs.at(-1)![1], 'api')
+  // The token never reaches what a failure shows.
+  status = 502
+  tokens = ['t-three']
+  const bad = await githubClient(run, async () => ({ status: 502, ok: false, text: '<html>' }))('q')
+  assert.equal(bad.stderr, 'HTTP 502')
+  assert.ok(!JSON.stringify(bad).includes('t-'))
+  assert.deepEqual(readGh(bad.stdout, bad.stderr, bad.code), { error: 'GitHub sent no data (HTTP 502)' })
+})
+
+test('githubClient uses gh when there is no fetch, no token, or fetch throws', async () => {
+  const calls: string[] = []
+  const run = (token: boolean): Runner => async (argv) => {
+    calls.push(argv[1]!)
+    return argv[1] === 'auth' ? { code: token ? 0 : 1, stdout: token ? 'tok\n' : '', stderr: '' } : { code: 0, stdout: '{"data":{}}', stderr: '' }
+  }
+  await githubClient(run(true), undefined)('q')
+  assert.deepEqual(calls.splice(0), ['api'])
+  let fetched = 0
+  const noToken = githubClient(run(false), async () => (fetched++, { status: 200, ok: true, text: '' }))
+  await noToken('q')
+  await noToken('q')
+  assert.deepEqual(calls.splice(0), ['auth', 'api', 'api'])
+  assert.equal(fetched, 0)
+  await githubClient(run(true), async () => { throw new Error('offline') })('q')
+  assert.deepEqual(calls.splice(0), ['auth', 'api'])
 })
 
 test('draws a gray dot for a stale answer and a gray x for none when GitHub does not answer', () => {

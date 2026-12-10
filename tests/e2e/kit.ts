@@ -1,6 +1,6 @@
 // What claude.spec.ts and pi.spec.ts share: a pseudo-terminal, its screen, the env and the report.
 // The fake model lives in model.ts.
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -152,6 +152,29 @@ export function baseEnv(): Record<string, string> {
   env.FORCE_COLOR = '2'
   env.TERM = 'xterm-256color'
   return env
+}
+
+// A gh first on PATH that logs each argv, then runs the real one: the run can prove pullywog read
+// the token and sent its queries over HTTP, not through gh. argv only, never what gh prints.
+// Windows has no shebang: the spy is left out there and `calls` reads null.
+export function ghSpy(env: Record<string, string>, name: string): { env: Record<string, string>; calls: () => string[] | null } {
+  if (process.platform === 'win32') return { env, calls: () => null }
+  const real = execFileSync('sh', ['-c', 'command -v gh'], { encoding: 'utf8', env }).trim()
+  const dir = scratch(`gh-${name}`)
+  mkdirSync(OUT, { recursive: true })
+  const log = join(OUT, `${name}gh-calls.log`)
+  writeFileSync(log, '')
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`)
+  chmodSync(join(dir, 'gh'), 0o755)
+  return { env: { ...env, PATH: `${dir}${delimiter}${env.PATH ?? ''}` }, calls: () => readFileSync(log, 'utf8').split('\n').filter(Boolean) }
+}
+
+// The direct path was taken: the token was read, and no query went through gh.
+export function checkGh(checks: Record<string, boolean>, calls: string[] | null) {
+  if (!calls) return
+  console.log('gh calls:', calls)
+  checks['gh auth token read'] = calls.includes('auth token')
+  checks['no gh api graphql'] = !calls.some(c => c.startsWith('api graphql'))
 }
 
 export function report(checks: Record<string, boolean>): never {
