@@ -991,3 +991,126 @@ test('a number that never got an answer and keeps failing backs off with its rep
   }
   expect(asked).toBe(3)
 })
+
+const fails = (exitCode: number, stderr: string, stdout = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+const SETUP = ["pullywog can't read GitHub yet.", 'Picked up within 5 minutes, no restart.']
+// What a mounted drawing shows as plain text, in order.
+const textsOf = async (ui: { findAll: (q: { type: string }) => Promise<{ text: string; props: Record<string, unknown> }[]> }) => (await ui.findAll({ type: 'Text' }))
+
+test('without gh: a gray ? on every reference, the install card, checked again after 5 minutes', async ($, on) => {
+  const clock = mock.clock(on)
+  let installed = false
+  const runs: string[][] = []
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    if (!installed) return fails(-1, 'spawn gh ENOENT')
+    // The folder is no git repo, so the list stays the folder's.
+    if (e.argv[1] === 'repo') return fails(1, 'no git remotes found\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1250: ISSUE } } }))
+  })
+  // gh cannot name the folder's repo, so the list is the folder's.
+  on('session.cwd', () => ({ value: '/work/shop' }))
+  const store: Record<string, unknown> = { 'tracked.dir./work/shop': { at: Date.now(), items: [{ repo: 'acme/pos-api', number: 1250 }] } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+  } as never)
+  const reply = await $.ui.mount(message('See #1319 and other/lib#3.'))
+  await clock.settle()
+  await clock.settle()
+  const said = (await textsOf(reply)).map((t) => String(t.text))
+  // Both the bare reference and the one in another repo: gh is missing for every repo.
+  expect(said.filter((t) => t === '? ')).toHaveLength(2)
+  expect((await textsOf(reply)).find((t) => String(t.text) === '? ')?.props.color).toBe('ansi256(8)')
+  for (const line of [...SETUP, '1. Install gh: ', 'https://cli.github.com', '2. Run: ']) expect(said.join('|')).toContain(line)
+  const login = (await textsOf(reply)).filter((t) => /gh|auth|login/.test(String(t.text)) && t.props.color === 'suggestion').map((t) => String(t.text)).join('')
+  expect(login.replace(/\s/g, '')).toBe('ghauthlogin'.repeat(2))
+  expect((await textsOf(reply)).find((t) => String(t.text) === 'https://cli.github.com')?.props.color).toBe('ansi256(4)')
+  // The tracked chip too.
+  const chip = await band.find({ key: 'pullywog-select-acme/pos-api#1250' })
+  expect(chip!.children.map(shown).join('')).toContain('? #1250')
+  // Polls slow down to 5 minutes: nothing in the next 4 minutes.
+  const before = runs.length
+  await clock.advance(240_000)
+  await clock.settle()
+  expect(runs.length).toBe(before)
+  // Installed and signed in: the next check, within 5 minutes, brings the dots back without a restart.
+  installed = true
+  await clock.advance(70_000)
+  await clock.settle()
+  await clock.settle()
+  expect((await band.find({ key: 'pullywog-select-acme/pos-api#1250' }))!.children.map(shown).join('')).toContain('⬤ #1250')
+})
+
+test('signed out: the sign-in card; an unreadable repo: its own card, other repos keep working', async ($, on) => {
+  const clock = mock.clock(on)
+  let signedIn = false
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return signedIn ? fails(1, 'no git remotes found\n') : fails(4, 'To get started with GitHub CLI, please run:  gh auth login\n')
+    if (e.argv[1] === 'auth') return signedIn ? ok('tok\n') : fails(1, 'no oauth token found for github.com\n')
+    // Signed in later: the token read at the start found none, so queries go through gh until it is read again.
+    if (signedIn) return ok(String(e.init?.stdin).includes('secret')
+      ? '{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name \'acme/secret\'."}]}'
+      : JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR } } }))
+    return fails(4, 'To get started with GitHub CLI, please run:  gh auth login\n')
+  })
+  let direct = 0
+  on('http.fetch', ($, e) => {
+    direct++
+    const body = String(e.init?.body)
+    const text = body.includes('"secret\\"') || body.includes('secret')
+      ? '{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name \'acme/secret\'."}]}'
+      : JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR } } })
+    return { value: { status: 200, ok: true, headers: {}, text } }
+  })
+  on('session.cwd', () => ({ value: '/work/shop' }))
+  const store: Record<string, unknown> = { 'tracked.dir./work/shop': { at: Date.now(), items: [{ repo: 'acme/pos-api', number: 1319 }, { repo: 'acme/secret', number: 5 }] } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+  } as never)
+  const reply = await $.ui.mount(message('See acme/pos-api#1319 and acme/secret#5.'))
+  await clock.settle()
+  await clock.settle()
+  let said = (await textsOf(reply)).map((t) => String(t.text))
+  expect(said.filter((t) => t === '? ')).toHaveLength(2)
+  expect(said.join('|')).toContain(SETUP[0])
+  expect(said.join('|')).toContain('Run: ')
+  expect(said.join('|')).not.toContain('1. Install gh: ')
+  // Signed in now: acme/pos-api works, acme/secret alone keeps a ? with its own card.
+  signedIn = true
+  await clock.advance(320_000)
+  await clock.settle()
+  await clock.settle()
+  const chipText = async (key: string) => (await band.find({ key }))!.children.map(shown).join('')
+  expect(await chipText('pullywog-select-acme/pos-api#1319')).toContain('⬤ #1319')
+  expect(await chipText('pullywog-select-acme/secret#5')).toContain('? #5')
+  // gh answered while the token waited; 5 minutes after the failed read it is read again and
+  // the direct path takes over, still without a restart.
+  const viaHttp = direct
+  await clock.advance(310_000)
+  await clock.settle()
+  await clock.settle()
+  expect(direct).toBeGreaterThan(viaHttp)
+  expect(await chipText('pullywog-select-acme/pos-api#1319')).toContain('⬤ #1319')
+  const again = await $.ui.mount({ ...message('See acme/pos-api#1319 and acme/secret#5.'), requestId: 'msg-2' } as never)
+  await clock.settle()
+  said = (await textsOf(again)).map((t) => String(t.text))
+  expect(said.filter((t) => t === '? ')).toHaveLength(1)
+  expect(said).toContain('⬤ ')
+  expect(said.join('|')).toContain('gh cannot read acme/secret.')
+  expect(said.join('|')).toContain('Check that your account can see it, or run')
+  expect(said.join('|')).toContain(' if the org needs SSO.')
+  expect(said.join('|')).not.toContain(SETUP[0])
+})

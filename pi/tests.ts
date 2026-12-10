@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, toAsk, MAX_PARK_MS, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
+  withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
-import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
+import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
@@ -602,4 +602,85 @@ test('draws a gray dot for a stale answer and a gray x for none when GitHub does
   assert.ok(decorate('#7', () => ({ item: open, at, loading: false })).includes(paint('open', DOT)))
   assert.ok(decorate('#7', () => ({ item: open, error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', DOT)))
   assert.ok(decorate('#7', () => ({ error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', 'x')))
+})
+
+test('classifyAccess reads gh missing, signed out and an unreadable repo from what gh and GitHub say', () => {
+  // Pi's run when the spawn fails; a shell; Windows.
+  assert.equal(classifyAccess({ code: -1, stdout: '', stderr: 'Error: spawn gh ENOENT' }), 'no-gh')
+  assert.equal(classifyAccess({ code: 127, stdout: '', stderr: 'sh: gh: command not found' }), 'no-gh')
+  // `gh auth token` and `gh api` with no account, as gh 2.x answers.
+  assert.equal(classifyAccess({ code: 1, stdout: '', stderr: 'no oauth token found for github.com\n' }), 'signed-out')
+  assert.equal(classifyAccess({ code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.\n' }), 'signed-out')
+  // GitHub's answer for a repo the account cannot see, as gh prints it (exit 1).
+  const notFound = '{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"locations":[{"line":1,"column":3}],"message":"Could not resolve to a Repository with the name \'acme/secret\'."}]}'
+  assert.equal(classifyAccess({ code: 1, stdout: notFound, stderr: "gh: Could not resolve to a Repository with the name 'acme/secret'." }), 'no-repo')
+  assert.equal(classifyAccess({ code: 0, stdout: notFound, stderr: '' }), 'no-repo')
+  const saml = '{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization."}]}'
+  assert.equal(classifyAccess({ code: 1, stdout: saml, stderr: '' }), 'no-repo')
+  // A number the repo does not have is only missing; a 502 is a failure to retry; a good answer is fine.
+  assert.equal(classifyAccess({ code: 1, stdout: '{"data":{"repository":{"n9":null}},"errors":[{"type":"NOT_FOUND","path":["repository","n9"],"message":"x"}]}', stderr: '' }), undefined)
+  assert.equal(classifyAccess({ code: 1, stdout: '<html>', stderr: 'HTTP 502' }), undefined)
+  assert.equal(classifyAccess({ code: 0, stdout: '{"data":{"repository":{}}}', stderr: '' }), undefined)
+})
+
+test('the setup card says what to do, the same words in both agents', () => {
+  const text = (a: Access) => accessLines(a, 'acme/secret').map((row) => row.map((r) => r.text).join(''))
+  assert.deepEqual(text('no-gh'), ["pullywog can't read GitHub yet.", '1. Install gh: https://cli.github.com', '2. Run: gh auth login', 'Picked up within 5 minutes, no restart.'])
+  assert.deepEqual(text('signed-out'), ["pullywog can't read GitHub yet.", 'Run: gh auth login', 'Picked up within 5 minutes, no restart.'])
+  assert.deepEqual(text('no-repo'), ['gh cannot read acme/secret.', 'Check that your account can see it, or run', 'gh auth refresh if the org needs SSO.'])
+  const runs = accessLines('no-gh', 'x').flat()
+  assert.deepEqual(runs.find((r) => r.tone === 'link'), { text: 'https://cli.github.com', tone: 'link', href: 'https://cli.github.com' })
+  assert.equal(accessLines('signed-out', 'x').flat().find((r) => r.tone === 'accent')?.text, 'gh auth login')
+  assert.equal(accessLines('no-repo', 'x').flat().find((r) => r.tone === 'accent')?.text, 'gh auth refresh')
+  const card = accessCard('no-gh', 'x').map(plain).join('\n')
+  assert.match(card, /2\. Run: gh auth login/)
+  assert.match(accessCard('no-gh', 'x').join(''), /\x1b\]8;;https:\/\/cli\.github\.com/)
+  assert.match(accessCard('no-gh', 'x').join(''), /\x1b\[94mgh \x1b\[39m\x1b\[94mauth /)
+})
+
+test('a gray ? marks a reference or chip GitHub cannot be read for, re-checked every 5 minutes', () => {
+  const denied: Entry = { at: 0, loading: false, access: 'no-gh' }
+  assert.equal(decorate('See #7.', () => denied), `See ${paint('dim', '?')} ${paint('link', '#7')}.`)
+  // The pointer finds it by its mark, so the setup card opens on hover.
+  assert.deepEqual(refAt('See ? #7.', 6), { repo: null, number: 7 })
+  const kept: Entry = { at: 0, loading: false, access: 'no-repo', item: item({ number: 7 }) }
+  assert.match(plain(chip({ repo: 'a/b', number: 7 }, kept, false, style).text), /^ \? #7 Fix/)
+  assert.equal(plain(chip({ repo: 'a/b', number: 7 }, denied, false, style).text), ' ? #7')
+  assert.equal(entryDelay({ ...kept, item: item({ mergeState: 'UNKNOWN' }) }), SLOW_MS)
+  // State 3 slows only its repo: another repo with a busy PR keeps its 10 s.
+  const entries = new Map<string, Entry>([
+    ['secret#1', { at: 0, loading: false, access: 'no-repo' }],
+    ['ok#2', { at: 0, loading: false, item: item({ number: 2, mergeState: 'UNKNOWN' }) }],
+  ])
+  // After an answer each repo waits as long as its entries say: the unreadable one 5 minutes.
+  const sched = new Map<string, Sched>([['secret', nextSched(undefined, [entries.get('secret#1')], false, 0)], ['ok', nextSched(undefined, [entries.get('ok#2')], false, 0)]])
+  const refs = [{ repo: 'secret', number: 1 }, { repo: 'ok', number: 2 }]
+  const due = (now: number) => duePolls(refs, (t) => entries.get(`${t.repo}#${t.number}`), sched, now).map((d) => d.repo).sort()
+  assert.deepEqual(due(FAST_MS), ['ok'])
+  assert.deepEqual(due(SLOW_MS - 1), ['ok'])
+  assert.deepEqual(due(SLOW_MS), ['ok', 'secret'])
+  // A good answer replaces the entry, so the ? goes with it.
+  entries.set('secret#1', { at: SLOW_MS, loading: false, item: item({ number: 1 }) })
+  assert.match(plain(chip({ repo: 'secret', number: 1 }, entries.get('secret#1'), false, style).text), /^ ⬤ #1/)
+})
+
+test('signing in later clears the signed-out state without a restart', async () => {
+  let signedIn = false
+  let clock = 0
+  const run: Runner = async (argv) => {
+    if (argv[1] === 'auth') return signedIn ? { code: 0, stdout: 'tok\n', stderr: '' } : { code: 1, stdout: '', stderr: 'no oauth token found for github.com\n' }
+    return signedIn ? { code: 0, stdout: '{"data":{"repository":{}}}', stderr: '' } : { code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run:  gh auth login\n' }
+  }
+  let fetched = 0
+  const gql = githubClient(run, async () => (fetched++, { status: 200, ok: true, text: '{"data":{"repository":{}}}', headers: {} }), () => clock)
+  assert.equal(classifyAccess(await gql('q')), 'signed-out')
+  signedIn = true
+  // The next poll already goes through: gh answers while the token waits for its re-read.
+  clock = 60_000
+  assert.equal(classifyAccess(await gql('q')), undefined)
+  assert.equal(fetched, 0)
+  // Five minutes after the failed read, the token is read again and the direct path takes over.
+  clock = TOKEN_RETRY_MS
+  assert.equal(classifyAccess(await gql('q')), undefined)
+  assert.equal(fetched, 1)
 })

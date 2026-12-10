@@ -3,10 +3,10 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { copyToClipboard, getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
-import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
+import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, duePolls, FAST_MS, githubClient, nextSched, toAsk, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
+  BATCH, bandLines, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
@@ -111,17 +111,41 @@ export default function pullywog(pi: ExtensionAPI) {
   let pointerTui: TUI | undefined
   let stopPointer: (() => void) | undefined
 
+  // No gh, or not signed in: every reference draws the setup card until a query gets through.
+  let access: 'no-gh' | 'signed-out' | undefined
+  // When asking for the folder's repo last failed for that reason: it is asked again after SLOW_MS.
+  let repoFailedAt = 0
+
   const redraw = () => tui?.requestRender()
+  // Pi keeps each message's drawn lines: a change of access redraws them all.
+  const setAccess = (a: typeof access) => {
+    if (a === access) return
+    access = a
+    // A bare #123 needs the folder's repo, which gh could not name before.
+    if (!a && cwdRepo === null && repoFailedAt) { cwdRepo = undefined; repoFailedAt = 0 }
+    // Other repos failed for the same reason: they are due again now, not in 5 minutes.
+    if (!a) for (const [k, e] of cache) {
+      if (!globalAccess(e.access)) continue
+      cache.set(k, { ...e, access: undefined })
+      sched.delete(k.slice(0, k.lastIndexOf('#')))
+    }
+    tui?.invalidate()
+    redraw()
+  }
   const repoOf = (r: Ref) => r.repo ?? cwdRepo
-  const lookup = (r: Ref) => {
+  const lookup = (r: Ref): Entry | undefined => {
     const repo = repoOf(r)
-    return repo ? cache.get(keyFor(repo, r.number)) : undefined
+    const e = repo ? cache.get(keyFor(repo, r.number)) : undefined
+    return access ? { at: 0, loading: false, ...e, access } : e
   }
 
   function askRepo() {
+    if (cwdRepo === null && access && Date.now() - repoFailedAt >= SLOW_MS) cwdRepo = undefined
     if (cwdRepo !== undefined) return Promise.resolve(cwdRepo)
     return run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd, timeoutMs: 15_000 }).then((out) => {
       cwdRepo = out.code === 0 && out.stdout.trim() ? out.stdout.trim() : null
+      const a = classifyAccess(out)
+      if (globalAccess(a)) { repoFailedAt = Date.now(); setAccess(a) }
       redraw()
       return cwdRepo
     })
@@ -181,8 +205,18 @@ export default function pullywog(pi: ExtensionAPI) {
     const fail = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error })
     try {
       // On the gh fallback the query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
-      const answer = readAnswer(repo, numbers, await graphql(query(repo, numbers)))
+      const out = await graphql(query(repo, numbers))
+      // A rate-limit park is GitHub asking for patience, not a setup step: it keeps its own message.
+      const a = out.limited ? undefined : classifyAccess(out)
+      if (a) {
+        if (globalAccess(a)) setAccess(a)
+        for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error: undefined, access: a })
+        // Not a failure to back off from: the entries' own delay holds the repo at 5 minutes.
+        return true
+      }
+      const answer = readAnswer(repo, numbers, out)
       viewer = answer.viewer ?? viewer
+      if (answer.got.some((g) => !g.error)) setAccess(undefined)
       for (const g of answer.got) {
         if (g.error) fail(g.number, g.error)
         else cache.set(keyFor(repo, g.number), g.item ? { at, loading: false, item: g.item } : { at, loading: false, missing: true })
@@ -328,6 +362,7 @@ export default function pullywog(pi: ExtensionAPI) {
           width: CARD_WIDTH,
           cardFor: (r) => {
             const entry = lookup(r)
+            if (entry?.access) return accessCard(entry.access, repoOf(r) ?? 'this repo')
             return entry?.item ? cardLines(entry.item, settings.cardStyle, viewer) : entry?.error ? errorCard(entry.error) : undefined
           },
           want: (r) => want(r),
@@ -460,6 +495,8 @@ export default function pullywog(pi: ExtensionAPI) {
       setInterval(reread, SHARED_READ_MS),
       setInterval(() => {
         for (const d of duePolls(tracked, lookup, sched, Date.now())) d.numbers.forEach((number) => want({ repo: d.repo, number }))
+        // Bare references wait for the folder's repo, which gh could not name while it was missing.
+        if (access && cwdRepo === null) void askRepo()
       }, FAST_MS),
     ]
   })

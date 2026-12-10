@@ -5,7 +5,7 @@
 // `npm run e2e:pi`. Each screen is saved as text in e2e-out/. Exit code 0 means every check passed.
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { baseEnv, checkGh, ghSpy, copied, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
+import { baseEnv, checkGh, ghSpy, pathWithoutGh, SETUP_TITLE, copied, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
 import { startModel } from './model.ts'
 
 const ROWS = 45, COLS = 140
@@ -124,4 +124,25 @@ try {
 }
 
 checkGh(checks, spy.calls())
+
+// Without gh: each reference draws a gray ? and its card says how to set gh up.
+const noGh = pathWithoutGh(env)
+if (noGh) {
+  const bare = new Terminal([process.env.E2E_PI ?? 'pi', '-ne', '-e', join(ROOT, 'pi', 'index.ts'), '--no-session'], ROOT, { ...env, PATH: noGh }, ROWS, COLS, 'pi-no-gh-')
+  try {
+    await sleep(8000)
+    await bare.send('PULLYWOG_E2E_REPLY')
+    await sleep(500)
+    bare.write('\r')
+    checks['no gh: gray ? on references'] = await bare.wait(t => t.includes(`? #${A}`), 60, 'marks')
+    const at = bare.find(`? #${A}`)
+    if (at) {
+      bare.write(`\x1b[<35;${at[0] + 3};${at[1]}M`)
+      checks['no gh: setup card'] = await bare.wait(t => t.includes(SETUP_TITLE) && t.includes('1. Install gh: https://cli.github.com')
+        && t.includes('2. Run: gh auth login') && t.includes('Picked up within 5 minutes, no restart.'), 15, 'card')
+    } else checks['no gh: setup card'] = false
+  } finally {
+    await bare.stop()
+  }
+}
 report(checks)

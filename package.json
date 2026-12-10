@@ -1,6 +1,6 @@
 {
   "name": "@accodev/pullywog",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "GitHub pull request tracking for Claude Code and Pi.",
   "license": "MIT",
   "type": "module",

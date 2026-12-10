@@ -1,5 +1,5 @@
 // The hover card, as lines of text with SGR colors and OSC 8 links. It needs no Pi host.
-import { DOT, SGR, day, findRefs, toneOf, type Item, type Tone } from './prs.ts'
+import { DOT, SGR, accessLines, day, findRefs, toneOf, type Access, type Item, type Tone } from './prs.ts'
 
 export const CARD_WIDTH = 66
 const INNER = CARD_WIDTH - 4 // two border cells and one blank cell on each side
@@ -132,3 +132,6 @@ export function cardLines(item: Item, style: 'card' | 'github', viewer: string):
 
 // The card of a lookup that failed: its error, in red.
 export const errorCard = (error: string) => popup([[seg(error, 'closed')]])
+
+// The setup card: what to install or run before pullywog can read GitHub.
+export const accessCard = (a: Access, repo: string) => popup(accessLines(a, repo).map((row) => row.map((r) => (r.href ? linked(r.text, r.href, r.tone) : seg(r.text, r.tone)))))
