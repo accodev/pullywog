@@ -125,9 +125,7 @@ const lookup = (r: { number: number }): Entry | undefined => (items[r.number] ? 
 const ESC = '\x1b'
 const dim = (s: string) => `${ESC}[90m${s}${ESC}[39m`
 const bold = (s: string) => `${ESC}[1m${s}${ESC}[22m`
-// The bar as Claude Code draws it: bold, the theme's inverse text on its orange.
 const style: Style = {
-  bar: (s) => `${ESC}[48;2;215;119;87m${ESC}[38;2;20;27;30m${s}${ESC}[0m`,
   mark: (s) => `${ESC}[94m${s}${ESC}[39m`,
   bold,
 }

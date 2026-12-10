@@ -1,4 +1,4 @@
-// The band checks of claude.spec.ts: a click tracks a reference, the bar folds the band, and the
+// The band checks of claude.spec.ts: a click tracks a reference, the top line is plain, and the
 // focus key, the arrows, `c` and `x` work on the selected chip.
 import { copied, sleep, type Terminal } from './kit.ts'
 
@@ -7,18 +7,19 @@ export const A = 30, B = 32, C = 33
 
 export function chipAt(term: Terminal, n: number): [number, number] | null {
   const lines = term.lines()
-  for (let row = 0; row < lines.length; row++) {
+  // Band rows come after the dotted top line and start one cell in, then the marker cell.
+  const top = lines.findIndex(l => l.includes('┈┈ tracked prs · '))
+  if (top < 0) return null
+  for (let row = top + 1; row < lines.length; row++) {
     const line = lines[row]
-    // A band row starts with a group label, or with its blank space on a group's next rows.
-    const bandRow = ['      needs you', '      waiting', '      done', ' '.repeat(16)].some(p => line.startsWith(p))
-    if (line.includes(`⬤ #${n} `) && bandRow) return [line.indexOf(`#${n}`) + 2, row + 1]
+    if (line.includes(`⬤ #${n} `) && /^ [ ▎]⬤ #/.test(line)) return [line.indexOf(`#${n}`) + 2, row + 1]
   }
   return null
 }
 
 const click = (term: Terminal, x: number, y: number) => term.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`)
 
-// The chip with a ▎ three cells before its # (design G1), when exactly one has it.
+// The chip with a ▎ three cells before its # (design R1), when exactly one has it.
 function picked(term: Terminal): number | null {
   const marks = new Map<number, boolean>()
   for (const n of [A, B]) {
@@ -35,28 +36,16 @@ export async function checkBand(term: Terminal, checks: Record<string, boolean>,
   await sleep(2000)
   term.dump('3-click')
   let first = chipAt(term, A)
-  checks['click tracks: chip and key row'] = first !== null && term.text().includes('x: remove')
+  // The selected PR's bottom line is one screen row: its keys end on the row that starts it, each
+  // letter drawn once.
+  const bottom = term.lines().find(l => l.includes(`┈┈ #${A}`)) ?? ''
+  checks['click tracks: chip and one-row bottom line'] = first !== null && bottom.includes('x: remove') && !/(\w): \1 /.test(bottom)
 
-  // Design P3: "Tracked PRs" on a bar of Claude Code's orange, bold; a click on it folds the band.
-  let bar = 0
-  term.lines().forEach((l, row) => {
-    if (!l.startsWith('   ▾ Tracked PRs')) return
-    const cell = term.cell(3, row)
-    checks['bar has a background and bold'] = cell.bg !== 'default' && cell.bold
-    bar = row + 1
-  })
-  if (bar) {
-    click(term, 10, bar)
-    await sleep(2000)
-    term.dump('3-folded')
-    const folded = chipAt(term, A) === null && term.text().includes('▸ Tracked PRs · 1')
-    const again = term.lines().findIndex(l => l.includes('▸ Tracked PRs'))
-    click(term, 10, again >= 0 ? again + 1 : bar)
-    await sleep(2000)
-    checks['bar folds and unfolds'] = folded && chipAt(term, A) !== null
-  } else {
-    checks['bar has a background and bold'] = false
-  }
+  // Design R1: the dotted top line, no background and no [-] of ours: the engine's own [-], on the
+  // row above, folds the band.
+  const topRow = term.lines().findIndex(l => l.includes('┈┈ tracked prs · '))
+  const topText = topRow >= 0 ? term.lines()[topRow].trimEnd() : ''
+  checks['top line plain, no fold mark of ours'] = topRow >= 0 && term.cell(topText.indexOf('tracked'), topRow).bg === 'default' && topText.endsWith('┈')
 
   // Track a second PR, select the first chip, focus the band, ↓ to the second, c copies, x removes.
   const second = term.find(`⬤ #${B}`)

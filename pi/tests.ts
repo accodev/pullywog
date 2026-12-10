@@ -2,14 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import {
-  DOT, paint, bandLines, cfHtml, chip, chipWidth, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
+  DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
   withTracked, withoutTracked, fresh, readGh, TRACKED_TTL_MS, TTL_MS, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
 } from './prs.ts'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
-const style: Style = { bar: (s) => `[${s}]`, mark: (s) => s, bold: (s) => s }
+const style: Style = { mark: (s) => s, bold: (s) => s }
 const item = (over: Partial<Item> = {}): Item => ({
   kind: 'pr', number: 1319, repo: 'acme/pos-api', title: 'Fix the till rounding', url: 'https://github.com/acme/pos-api/pull/1319',
   state: 'OPEN', author: 'lgreen', when: 'opened 2 days ago', created: new Date(Date.now() - 2 * 86_400_000).toISOString(), checks: { ok: 3, failed: 1, pending: 0, total: 4 },
@@ -138,14 +138,44 @@ test('groups: needs you, waiting, done', () => {
   assert.equal(groupOf(undefined, 'me'), 1)
 })
 
-test('a chip fills its width: marker, dot, number, title, author, age and the red x', () => {
-  const width = chipWidth(118, 3)
-  assert.equal(width, 33)
-  const c = plain(chip({ repo: 'acme/pos-api', number: 1319 }, entry(item()), width, true, style))
-  assert.equal(c.length, width)
-  assert.match(c, /^▎⬤ #1319 Fix the ti… lgreen 2d x +$/)
-  assert.match(chip({ repo: 'a/b', number: 1 }, entry(item()), width, false, style), /\x1b\[31m x\x1b\[39m/)
-  assert.equal(plain(chip({ repo: 'a/b', number: 4 }, { at: 0, loading: false, error: 'boom' }, width, false, style)).trim(), 'x #4')
+test('a chip is the marker, dot, number and title, nothing more; loading and failed ones keep their glyph', () => {
+  const c = chip({ repo: 'acme/pos-api', number: 1319 }, entry(item()), true, style)
+  assert.equal(plain(c.text), `▎⬤ #1319 ${item().title}`)
+  assert.equal(c.cells, plain(c.text).length)
+  assert.equal(plain(chip({ repo: 'a/b', number: 1 }, entry(item()), false, style, 6).text), ' ⬤ #1 Fix t…')
+  assert.equal(plain(chip({ repo: 'a/b', number: 4 }, { at: 0, loading: false, error: 'boom' }, false, style).text), ' × #4')
+  assert.equal(plain(chip({ repo: 'a/b', number: 5 }, { at: 0, loading: true }, false, style).text), ' ○ #5')
+})
+
+test('each column is as wide as its longest chip and a gap of 3; titles are cut to fit the row', () => {
+  assert.deepEqual(columnsFor([[{ cells: 20, title: 10 }, { cells: 12, title: 4 }], [{ cells: 25, title: 15 }]], 100), { widths: [28, 12], title: 15 })
+  const tight = columnsFor([[{ cells: 40, title: 30 }, { cells: 40, title: 30 }]], 60)
+  assert.ok(tight.widths.reduce((n, w) => n + w, 0) <= 60)
+  assert.equal(columnsFor([[{ cells: 40, title: 30 }]], 5).title, 8)
+})
+
+test('the band never draws wider than the terminal', () => {
+  const cells = (b: Band, w: number) => bandLines(b, w, style).lines.map((l) => plain(l).length)
+  const mine = { ...band(), viewer: 'someone' }
+  for (const w of [20, 30, 40, 80, 120]) {
+    for (const over of [{}, { perRow: 6 }, { selected: keyFor('acme/pos-api', 1319) }, { selected: keyFor('acme/pos-api', 1319), focused: true, armed: keyFor('acme/pos-api', 1319) }]) {
+      for (const n of cells({ ...mine, ...over }, w)) assert.ok(n <= w, `${n} cells at width ${w}`)
+    }
+  }
+  // Six to a row do not fit 80 columns: fewer go on a row, titles keep 8 cells.
+  const many = [1, 2, 3, 4, 5, 6].map((number) => ({ repo: 'a/b', number }))
+  const six = bandLines(band({ perRow: 6, tracked: many, lookup: (t) => entry(item({ number: t.number })) }), 80, style).lines.map(plain)
+  assert.ok(six.length > 4)
+  for (const l of six) assert.ok(l.length <= 80)
+  // At 80 columns, a selected PR keeps its ways out; armed at 120, the long label fits on the row.
+  const at80 = plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), focused: true, viewer: 'x' }), 78, style))
+  assert.equal(at80.length, 78)
+  assert.match(at80, / · x: remove · esc: back ┈*$/)
+  assert.doesNotMatch(at80, /c: copy link/)
+  const armed = plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319), focused: true, armed: keyFor('acme/pos-api', 1319), viewer: 'x' }), 120, style).lines.at(-1)!)
+  assert.equal(armed.length, 120)
+  assert.match(armed, /a: press again to approve/)
+  assert.match(armed, /esc: back/)
 })
 
 const tracked: Tracked[] = [{ repo: 'acme/pos-api', number: 1319 }, { repo: 'acme/pos-api', number: 1400 }, { repo: 'acme/pos-api', number: 1500 }]
@@ -158,21 +188,55 @@ const band = (over: Partial<Band> = {}): Band => ({
   tracked, lookup: (t) => entry(items[t.number]!), viewer: 'me', selected: null, armed: null, folded: false, perRow: 3, focused: false, ...over,
 })
 
-test('the band: a blank row, the full-width bar, then the groups indented under it', () => {
+test('the band: the dotted top line with the count and [-], the chips one cell in, a bare bottom line', () => {
   const { lines, hits } = bandLines(band(), 120, style)
-  assert.equal(lines[0], '')
-  assert.equal(lines[1], `  [ ▾ Tracked PRs${' '.repeat(118 - 14)}]`)
-  assert.deepEqual(lines.slice(2).map((l) => plain(l).slice(0, 16)), ['      needs you ', '      waiting   ', '      done      '])
+  const shown = lines.map(plain)
+  assert.equal(shown[0], '')
+  assert.match(shown[1]!, /^  ┈┈ tracked prs · 3 · 1 need you ┈+ \[-]$/)
+  assert.equal(shown[1]!.length, 120)
+  assert.match(lines[1]!, /\x1b\[33m · 1 need you\x1b\[39m/)
+  assert.equal(shown.length, 4)
+  assert.ok(shown[2]!.startsWith('  ⬤ #1400 '))
+  assert.equal(shown[3], `  ${'┈'.repeat(118)}`)
   assert.deepEqual(hits.map((h) => h.target), ['bar', keyFor('acme/pos-api', 1400), keyFor('acme/pos-api', 1319), keyFor('acme/pos-api', 1500)])
-  assert.deepEqual(hits[1], { row: 2, from: 16, to: 49, target: keyFor('acme/pos-api', 1400) })
+  // Tight columns: each is its longest chip and a gap of 3.
+  const w = ` ⬤ #1400 ${item().title}`.length + 3
+  assert.deepEqual(hits[1], { row: 2, from: 1, to: 1 + w, target: keyFor('acme/pos-api', 1400) })
+  assert.equal(shown[2]!.indexOf('⬤ #1319'), 1 + w + 1)
+  const none = bandLines(band({ lookup: (t) => entry(items[t.number]!.number === 1400 ? item({ number: 1400 }) : items[t.number]!) }), 120, style)
+  assert.match(plain(none.lines[1]!), /^  ┈┈ tracked prs · 3 ┈+ \[-]$/)
 })
 
-test('folded, the band is the bar with the count; focused, it lists the keys for the selected PR', () => {
-  assert.deepEqual(bandLines(band({ folded: true }), 120, style).lines.map(plain).map((l) => l.replace(/ *]$/, "")), ['', '  [ ▸ Tracked PRs · 3'])
+test('folded, the band is the top line with [+]; selecting changes only the bottom line', () => {
+  const folded = bandLines(band({ folded: true }), 120, style).lines.map(plain)
+  assert.equal(folded.length, 2)
+  assert.match(folded[1]!, /\[\+]$/)
+  const before = bandLines(band(), 120, style).lines
+  const after = bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 120, style).lines
+  assert.equal(after.length, before.length)
+  assert.equal(plain(after.at(-1)!).length, 120)
+  const bottom = plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 140, style).lines.at(-1)!)
+  assert.match(bottom, /^  ┈┈ #1319 lgreen · 2d · ✗ 1 of 4 checks failed · a: approve · r: request changes · f: re-run failed · o: open · c: copy link · x: remove ┈+$/)
+  assert.match(plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319), focused: true }), 150, style).lines.at(-1)!), / · x: remove · esc: back ┈+$/)
+  assert.match(plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 120, style).lines[2]!), /▎⬤ #1319/)
+  // Too narrow for it all: the checks shorten to a count in their color, then the author and age go.
+  const narrow = bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 121, style)
+  assert.equal(plain(narrow).length, 121)
+  assert.match(plain(narrow), /^┈┈ #1319 lgreen · 2d · ✗ 1\/4 · a: approve .* x: remove ┈+$/)
+  assert.match(narrow, /\x1b\[31m✗ 1\/4\x1b\[39m/)
+  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 112, style)), /^┈┈ #1319 lg… · ✗ 1\/4 · a: approve/)
+  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 106, style)), /^┈┈ #1319 ✗ 1\/4 · a: approve/)
   const keys = keysFor(band({ selected: keyFor('acme/pos-api', 1319), focused: true }))
   assert.deepEqual(keys, ['a approve', 'r request changes', 'f re-run failed', 'o open', 'c copy link', 'x remove', 'esc back'])
   assert.deepEqual(keysFor(band({ selected: keyFor('acme/pos-api', 1319), armed: keyFor('acme/pos-api', 1319) }))[0], 'a press again to approve')
-  assert.equal(plain(bandLines(band({ focused: true, selected: keyFor('acme/pos-api', 1500) }), 120, style).lines.at(-1)!).trim(), 'f re-run failed   o open   c copy link   x remove   esc back')
+})
+
+test('the bottom line words the checks: passed, running, or nothing', () => {
+  const one = (checks?: Item['checks']) => plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), lookup: () => entry(item({ checks })) }), 140, style))
+  assert.match(one({ ok: 2, failed: 0, pending: 0, total: 2 }), /lgreen · 2d · ✓ checks passed · a: approve/)
+  assert.match(one({ ok: 1, failed: 0, pending: 1, total: 2 }), /2d · ◌ checks running · a: /)
+  assert.match(one(undefined), /lgreen · 2d · a: approve/)
+  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), lookup: () => ({ at: 0, loading: true }) }), 60, style)), /^┈┈ #1319 · x: remove ┈+$/)
 })
 
 test('arrows step through the chips in the order the band draws them', () => {

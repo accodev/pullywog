@@ -93,8 +93,6 @@ let listReadAt = 0
 let selected: string | null = null
 // Approving is seen by others on GitHub: the first press arms it, the second sends it.
 let armed: string | null = null
-// The band shows only its title bar, for this session, after a click on it.
-let folded = false
 // A saved list goes once no session has used it for this long.
 const TRACKED_TTL_MS = 14 * 86_400_000
 // Another session may change a shared list: the band reads it again this often.
@@ -917,40 +915,46 @@ export const register: Register = (on, options) => {
     for (const t of tracked) want($, { repo: t.repo, number: t.number, label: '' })
 
     const { Box, Text, Button, Link } = $.ui.resolve(e)
-    // Design G1: chips in groups (needs you, waiting, done), a dim label before each group's first
-    // row; a ▎ in the theme's suggestion color marks the selected chip. No fill or underline: a
-    // terminal draws an underline in each character's color.
-    const LABEL = 10
-    // Design I3: the group rows start four cells right of the Tracked PRs bar, as its contents.
-    const INDENT = 4
-    const columns = Math.max(40, e.props.bodyColumns) - 2
-    // `perRow` chips share what the indent and label leave, each with a cell of gap: 32 cells in 120 columns.
-    const CHIP = Math.max(24, Math.min(44, Math.floor((columns - INDENT - LABEL) / perRow) - 1))
+    // Design R1: the band between two dotted lines. The chips start one cell in, so the dot after
+    // the marker sits under the top line's first ┈; a ▎ in the theme's suggestion color marks the
+    // selected chip. No fill or underline: a terminal draws an underline in each character's color.
+    const INDENT = 1
+    // Shorter than this a title says too little to tell PRs apart: fewer chips go on a row instead.
+    const MIN_TITLE = 8
+    // A line wider than the body wraps, and a second row would move the prompt.
+    const W = Math.max(0, e.props.bodyColumns)
     type Run = { text: string; color?: string; bold?: boolean }
+    const dots = (n: number) => '┈'.repeat(Math.max(0, n))
+    const cut = (s: string, n: number) => (n <= 0 ? '' : s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s)
+    const cells = (runs: Run[]) => runs.reduce((n, r) => n + r.text.length, 0)
+    // Cut run by run, so a cut line keeps each part's color: a red check count stays red.
+    const fit = (runs: Run[], width: number) => {
+      const out: Run[] = []
+      let left = Math.max(0, width)
+      for (const r of runs) {
+        if (left <= 0) break
+        out.push(r.text.length <= left ? r : { ...r, text: cut(r.text, left) })
+        left -= r.text.length
+      }
+      return out
+    }
+    const texts = (runs: Run[]) => runs.map((r) => Text({ color: r.color, bold: r.bold, children: [r.text] }))
 
-    const chip = (t: Tracked) => {
+    const chipRuns = (t: Tracked, room = Infinity): Run[] => {
       const key = keyFor(t.repo, t.number)
       const entry = cache.get(key)
       const item = entry?.item
-      const runs: Run[] = []
-      if (!item) runs.push({ text: `${entry?.error ? 'x' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
-      else {
-        const c = item.checks
-        const tail: Run[] = [
-          // A long login would eat the title: ten cells at most.
-          { text: ` ${item.author.length > 10 ? `${item.author.slice(0, 9)}…` : item.author} ${age(item.created)}`, color: C.dim },
-          ...(c?.total ? [{ text: ` ${c.failed ? 'x' : c.pending ? '●' : '✓'}`, color: c.failed ? C.closed : c.pending ? C.warn : C.open }] : []),
-        ]
-        const head = `#${t.number} `
-        // The title takes what the chip has left after the marker, dot, number, author, age, checks and one cell of space.
-        const room = Math.max(4, CHIP - 3 - head.length - tail.reduce((n, r) => n + r.text.length, 0) - 1)
-        const title = item.title.length > room ? `${item.title.slice(0, room - 1)}…` : item.title
-        runs.push({ text: `${DOT} `, color: entry?.error ? C.dim : color(item) }, { text: head, color: C.link, bold: true }, { text: title }, ...tail)
-      }
-      const used = 1 + runs.reduce((n, r) => n + r.text.length, 0)
+      const runs: Run[] = [selected === key ? { text: '▎', color: 'suggestion' } : { text: ' ' }]
+      if (!item) runs.push({ text: `${entry?.error ? '×' : '○'} `, color: C.dim }, { text: `#${t.number}`, color: C.link, bold: true })
+      else runs.push({ text: `${DOT} `, color: entry?.error ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
+      return runs
+    }
+
+    const chip = (t: Tracked, width: number | null, room: number) => {
+      const key = keyFor(t.repo, t.number)
+      const runs = chipRuns(t, room)
       // No × on the chip: x (or a click on `x: remove`) removes the selected one.
-      runs.push({ text: ' '.repeat(Math.max(1, CHIP - used)) })
-      const edge = selected === key ? { text: '▎', color: 'suggestion' } : { text: ' ' }
+      if (width !== null) runs.push({ text: ' '.repeat(Math.max(0, width - cells(runs))) })
       return Box({
         key: `pullywog-chip-${key}`, flexDirection: 'row', flexShrink: 0,
         children: [
@@ -958,14 +962,19 @@ export const register: Register = (on, options) => {
           Button({
             key: `pullywog-select-${key}`, label: `select #${t.number}`, plain: true,
             onPress: () => { selected = key; armed = null; $.ui.invalidate('ui.render') },
-            children: [edge, ...runs].map((r) => Text({ color: r.color, bold: 'bold' in r ? r.bold : undefined, children: [r.text] })),
+            children: texts(runs),
           }),
         ],
       })
     }
 
-    // A hotkey button drawn plain: the key in the accent color, then its label (`a: approve`).
-    const hotkey = (letter: string, label: string, onPress: () => unknown) => Button({ key: `pullywog-${letter}`, hotkey: letter, label, plain: true, onPress })
+    // The engine draws a plain hotkey Button as `o: open`: the width math counts it that way.
+    const keyList: { letter: string; label: string; el: RenderElement }[] = []
+    const hotkey = (letter: string, label: string, onPress: () => unknown) => {
+      const el = Button({ key: `pullywog-${letter}`, hotkey: letter, label, plain: true, onPress })
+      keyList.push({ letter, label, el })
+      return el
+    }
 
     const picked = tracked.find((t) => keyFor(t.repo, t.number) === selected)
     const item = picked ? cache.get(keyFor(picked.repo, picked.number))?.item : undefined
@@ -978,7 +987,7 @@ export const register: Register = (on, options) => {
         const refresh = () => { cache.delete(key); want($, { repo: item.repo, number: item.number, label: '' }) }
         const web = ['gh', item.kind === 'pr' ? 'pr' : 'issue', 'view', String(item.number), '--repo', item.repo, '--web']
         if (isOpen && item.author !== viewer) {
-          keys.push(hotkey('a', armed === key ? 'press a again to approve' : 'approve', async () => {
+          keys.push(hotkey('a', armed === key ? 'press again to approve' : 'approve', async () => {
             if (armed !== key) { armed = key; $.ui.invalidate('ui.render'); return }
             armed = null
             await act($, ['gh', 'pr', 'review', String(item.number), '--repo', item.repo, '--approve'], `approved #${item.number}`)
@@ -999,36 +1008,94 @@ export const register: Register = (on, options) => {
       keys.push(hotkey('x', 'remove', () => untrack($, key)))
     }
 
-    // Each group fills rows of `perRow` chips; only its first row carries the label.
-    const groups: [string, Tracked[]][] = [['needs you', []], ['waiting', []], ['done', []]]
-    for (const t of tracked) groups[groupOf(cache.get(keyFor(t.repo, t.number))?.item)]![1].push(t)
-    const rows: RenderElement[] = []
-    for (const [name, list] of groups) {
-      for (let i = 0; i < list.length; i += perRow) {
-        rows.push(Box({
-          flexDirection: 'row', paddingLeft: 2 + INDENT,
-          children: [
-            Text({ color: C.dim, children: [(i ? '' : name).padEnd(LABEL)] }),
-            Box({ flexDirection: 'row', columnGap: 1, children: list.slice(i, i + perRow).map(chip) }),
-          ],
-        }))
-      }
+    const groups: Tracked[][] = [[], [], []]
+    for (const t of tracked) groups[groupOf(cache.get(keyFor(t.repo, t.number))?.item)]!.push(t)
+    const flat = groups.flat()
+    // Columns take only what their chips need, so short titles leave room for long ones; one title
+    // length for all keeps the cut even across the band. A narrow body or a high bandPerRow puts
+    // fewer chips on a row until the titles keep MIN_TITLE.
+    const titleOf = (t: Tracked) => cache.get(keyFor(t.repo, t.number))?.item?.title.length ?? 0
+    let per = perRow
+    let lines: Tracked[][]
+    let widths: number[]
+    let cap: number
+    for (;;) {
+      lines = []
+      for (let i = 0; i < flat.length; i += per) lines.push(flat.slice(i, i + per))
+      const cols = Math.max(...lines.map((l) => l.length))
+      const widthsAt = (c: number) => Array.from({ length: cols }, (_, i) => Math.max(0, ...lines.map((l) => (l[i] ? cells(chipRuns(l[i]!)) - titleOf(l[i]!) + Math.min(titleOf(l[i]!), c) : 0))) + (i < cols - 1 ? 3 : 0))
+      const min = per > 1 ? MIN_TITLE : 1
+      cap = Math.max(0, ...flat.map(titleOf))
+      while (cap > min && widthsAt(cap).reduce((n, w) => n + w, 0) > W - INDENT) cap--
+      widths = widthsAt(cap)
+      if (per === 1 || widths.reduce((n, w) => n + w, 0) <= W - INDENT) break
+      per--
     }
-    // Design P3: the title on a bar of Claude Code's orange across the band, bold, in the theme's
-    // inverse text color. A Box's background leaves empty cells bare, so the text runs the width.
-    // A click on it folds the chips away and back: the engine's own collapse (ctrl+x ctrl+a, [-])
-    // hides the whole band, this bar included.
-    const label = folded ? ` ▸ Tracked PRs · ${tracked.length}` : ' ▾ Tracked PRs'
-    const hint = Box({
+    const rows = lines.map((l) => Box({
+      flexDirection: 'row', paddingLeft: INDENT,
+      children: l.map((t, i) => chip(t, i < l.length - 1 ? widths[i]! : null, cap)),
+    }))
+
+    // No fold of our own: the engine's [-] and ctrl+x ctrl+a fold the whole band, and draw that
+    // [-] on the blank row above the top line, which marginTop keeps for it.
+    const need = groups[0]!.length
+    const head: Run[] = [{ text: '┈┈ ', color: C.dim }, { text: 'tracked prs' }, { text: ` · ${tracked.length}`, color: C.dim }, ...(need ? [{ text: ` · ${need} need you`, color: C.warn }] : []), { text: ' ' }]
+    const top = Box({
       flexDirection: 'row', paddingLeft: 2, marginTop: 1,
-      children: [Button({
-        key: 'pullywog-fold', label: folded ? 'show the tracked PRs' : 'hide the tracked PRs', plain: true,
-        onPress: () => { folded = !folded; $.ui.invalidate('ui.render') },
-        children: [Text({ color: 'inverseText', backgroundColor: 'claude', bold: true, children: [label.padEnd(columns)] })],
-      })],
+      children: texts(fit([...head, { text: dots(W - 2 - cells(head)), color: C.dim }], W - 2)),
     })
-    const keyRow = keys.length ? [Box({ flexDirection: 'row', flexWrap: 'wrap', columnGap: 3, paddingLeft: 2, children: keys })] : []
-    const ours = Box({ flexDirection: 'column', children: folded ? [hint] : [hint, ...rows, ...keyRow] })
+
+    // The bottom line keeps one row whatever is selected, so selecting never moves the prompt. Room
+    // goes first from the checks' words, then the author and age, then keys from the end; x goes
+    // last, since it is how a PR leaves the band.
+    let bottom: RenderElement
+    if (!picked) bottom = Box({ key: 'pullywog-bottom', flexDirection: 'row', paddingLeft: 2, children: [Text({ color: C.dim, children: [dots(W - 2)] })] })
+    else {
+      const width = W - 2
+      const c = item?.checks
+      const checksRun = (short: boolean): Run | null => !c?.total ? null
+        : c.failed ? { text: short ? `✗ ${c.failed}/${c.total}` : `✗ ${c.failed} of ${c.total} checks failed`, color: C.closed }
+        : c.pending ? { text: short ? `◌ ${c.total - c.pending}/${c.total}` : '◌ checks running', color: C.warn }
+        : { text: short ? `✓ ${c.ok}/${c.total}` : '✓ checks passed', color: C.open }
+      const words = item ? [item.author, age(item.created)].filter(Boolean).join(' · ') : ''
+      const num = `#${picked.number}`
+      const keys = [...keyList]
+      const keysLength = () => keys.reduce((n, k, i) => n + (i ? 3 : 0) + k.letter.length + 2 + k.label.length, 0)
+      const lead = 3 + num.length + 3
+      let room = width - lead - keysLength() - 2
+      let checks = checksRun(false)
+      const detailOf = (w: string) => (w ? 1 + w.length : 0) + (checks ? (w ? 3 : 1) + checks.text.length : 0)
+      if (checks && detailOf(words) > room) checks = checksRun(true)
+      let shown = words
+      if (detailOf(shown) > room) {
+        const spare = room - 1 - (checks ? 3 + checks.text.length : 0)
+        shown = spare >= 2 ? cut(words, spare) : ''
+      }
+      if (detailOf(shown) > room) checks = null
+      while (room < 0 && keys.length) {
+        const i = keys.map((k) => k.letter === 'x').lastIndexOf(false)
+        keys.splice(i < 0 ? keys.length - 1 : i, 1)
+        room = width - lead - keysLength() - 2
+      }
+      const before: Run[] = [
+        { text: '┈┈ ', color: C.dim }, { text: num, color: C.link, bold: true },
+        ...(shown ? [{ text: ` ${shown}`, color: C.dim }] : []),
+        ...(checks ? [{ text: shown ? ' · ' : ' ', color: C.dim }, checks] : []),
+        ...(keys.length ? [{ text: ' · ', color: C.dim }] : []),
+      ]
+      // Buttons cannot be cut: the runs around them take what the keys leave.
+      const fixed = fit(before, width - keysLength())
+      const used = cells(fixed) + keysLength()
+      bottom = Box({
+        key: 'pullywog-bottom', flexDirection: 'row', paddingLeft: 2,
+        children: [
+          ...texts(fixed),
+          ...keys.flatMap((k, i) => (i ? [Text({ color: C.dim, children: [' · '] }), k.el] : [k.el])),
+          ...(width - used > 0 ? [Text({ color: C.dim, children: [` ${dots(width - used - 1)}`] })] : []),
+        ],
+      })
+    }
+    const ours = Box({ key: 'pullywog-band', flexDirection: 'column', children: [top, ...rows, bottom] })
     return theirs ? Box({ flexDirection: 'column', children: [ours, theirs] }) : ours
   })
 }

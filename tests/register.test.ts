@@ -21,6 +21,18 @@ const message = (text: string) => ({
   props: { text, isFirstOfReply: true },
 }) as const
 
+// A row as the terminal shows it: a plain hotkey Button draws as `o: open`, the engine's prefix
+// and its label, whatever children it has.
+type Drawn = { type?: string; props?: Record<string, unknown>; children?: unknown[] } | string
+const shown = (n: unknown): string => {
+  if (typeof n === 'string') return n
+  const d = n as Exclude<Drawn, string>
+  if (d.type === 'Button' && d.props?.hotkey) return `${d.props.hotkey}: ${d.props.label}`
+  return (d.children ?? []).map(shown).join('')
+}
+// The band's drawn rows: one per child of its column.
+const bandRows = async (ui: { find: (q: { key: string }) => Promise<{ children: unknown[] } | undefined> }) => ((await ui.find({ key: 'pullywog-band' }))?.children ?? []).map(shown)
+
 const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 
 test('draws references in text and in a numbers column with a dot, a link and the mockup card', async ($, on) => {
@@ -240,33 +252,33 @@ test('a click tracks a PR in the band above the prompt, with actions for the sel
   await clock.settle()
   // The click tracked #1319 and selected it: its chip and the hotkey row show.
   expect(await band.find({ key: 'pullywog-select-acme/pos-api#1319' })).toBeDefined()
-  // Design G1: a ▎ in the theme's suggestion color marks the selected chip; the chip shows the
-  // author and age dim and the checks' mark; it sits in the waiting group (not yours, no review
-  // asked of you); the hint row says only "tracked". No fill or underline anywhere.
+  // Design R1: a ▎ in the theme's suggestion color marks the selected chip; the chip is the dot,
+  // number and title only; the dotted top line counts the PRs, with [-]. No fill or underline anywhere.
   const texts = await band.findAll({ type: 'Text' })
   const said = texts.map((t) => String(t.text))
   expect(texts.find((t) => String(t.text) === '▎')?.props.color).toBe('suggestion')
-  expect(said).toContain('#1319 ')
-  expect(said).toContain(' lgreen 2d')
-  expect(said).toContain(' x')
-  expect(said).toContain('waiting   ')
-  const title = texts.find((t) => String(t.text).startsWith(' ▾ Tracked PRs'))!
-  expect([title.props.color, title.props.backgroundColor, title.props.bold, String(title.text).length]).toEqual(['inverseText', 'claude', true, 113])
-  expect(texts.some((t) => (t !== title && t.props.backgroundColor) || t.props.underline)).toBe(false)
-  // One blank row above the bar parts the band from the transcript.
+  expect(said).toContain('#1319')
+  expect(said).toContain(' fix: round VAT per line')
+  expect(said).not.toContain('waiting   ')
+  expect(texts.some((t) => t.props.backgroundColor || t.props.underline)).toBe(false)
+  const lineOf = async (key: string) => (await band.find({ key }))
+  expect(said.slice(said.indexOf('┈┈ '), said.indexOf('┈┈ ') + 3).join('')).toBe('┈┈ tracked prs · 1')
+  // 115 body columns: two of indent, then the top line runs to the band's edge.
+  const topLine = (await bandRows(band))[0]!
+  // No fold of ours: the engine's [-] folds the band, so the top line is plain text to its end.
+  expect(topLine).toMatch(/^┈┈ tracked prs · 1 ┈+$/)
+  expect(2 + topLine.length).toBe(115)
+  expect(await lineOf('pullywog-fold')).toBeUndefined()
+  // One blank row above the top line, where the engine draws its own [-].
   expect((await band.findAll({ type: 'Box' })).filter((b) => b.props.marginTop === 1)).toHaveLength(1)
-  // 115 body columns: three chips of 32 cells beside the 4-cell indent and the 10-cell label.
-  const at = said.indexOf('▎') // then the dot, number, title, author and age, checks, and the space to the chip's end
-  expect(said.slice(at, at + 7).join('')).toHaveLength(32)
-  // A click on the bar folds the chips and keys away, leaving the bar with the count; again, back.
-  await band.press({ key: 'pullywog-fold' })
-  await clock.settle()
-  expect(await band.find({ key: 'pullywog-select-acme/pos-api#1319' })).toBeUndefined()
-  expect(await band.find({ key: 'pullywog-x' })).toBeUndefined()
-  expect((await band.findAll({ type: 'Text' })).some((t) => String(t.text).startsWith(' ▸ Tracked PRs · 1'))).toBe(true)
-  await band.press({ key: 'pullywog-fold' })
-  await clock.settle()
-  expect(await band.find({ key: 'pullywog-select-acme/pos-api#1319' })).toBeDefined()
+  // The bottom line: the selected PR's number, author, age and checks, then its keys as the engine
+  // draws them, on one row of 115 cells: the checks shorten to a count in their color, then the author and age.
+  const rows = await bandRows(band)
+  const bottom = rows.at(-1)!
+  expect(2 + bottom.length).toBeLessThanOrEqual(115)
+  expect(bottom).toMatch(/^┈┈ #1319 lgr… · ✗ 1\/2 · a: approve · r: request changes · f: re-run failed · o: open · c: copy link · x: remove ┈*$/)
+  expect(texts.find((t) => String(t.text) === '✗ 1/2')?.props.color).toBe('ansi256(1)')
+  for (const r of rows) expect(r.length).toBeLessThanOrEqual(115)
   const hotkeys = (await band.findAll({ type: 'Button' })).flatMap((b) => (b.props.hotkey ? [`${b.props.hotkey}: ${b.props.label}`] : []))
   expect(hotkeys).toEqual(['a: approve', 'r: request changes', 'f: re-run failed', 'o: open', 'c: copy link', 'x: remove'])
 
@@ -296,7 +308,10 @@ test('a click tracks a PR in the band above the prompt, with actions for the sel
   // a: approving takes two presses; only the second runs gh.
   await band.press({ key: 'pullywog-a' })
   expect(runs.some((r) => r[1] === 'pr' && r[2] === 'review')).toBe(false)
-  expect((await band.find({ key: 'pullywog-a' }))?.props.label).toBe('press a again to approve')
+  expect((await band.find({ key: 'pullywog-a' }))?.props.label).toBe('press again to approve')
+  // Armed, the longer label still fits the one row.
+  expect((await bandRows(band)).at(-1)!.length).toBeLessThanOrEqual(113)
+  expect((await bandRows(band)).at(-1)).toMatch(/a: press again to approve · .*x: remove/)
   await band.press({ key: 'pullywog-a' })
   await clock.settle()
   expect(runs).toContainEqual(['gh', 'pr', 'review', '1319', '--repo', 'acme/pos-api', '--approve'])
@@ -378,19 +393,30 @@ test('shares tracked PRs per repo and groups them: needs you, waiting, done', as
   await clock.settle()
   expect(await band.find({ key: 'pullywog-select-acme/other#5' })).toBeUndefined()
   // #1319 asks for your review and #1400 is yours with a failing check: they need you. The open
-  // issue waits. #1307 is merged. Each group's first row carries its label.
-  const said = (await band.findAll({ type: 'Text' })).map((t) => String(t.text))
+  // issue waits. #1307 is merged. The band keeps that order, with no group labels; the top line
+  // counts the two that need you in the warn color.
+  const texts = await band.findAll({ type: 'Text' })
+  const said = texts.map((t) => String(t.text))
   const at = (s: string) => said.indexOf(s)
-  expect(at('needs you ')).toBeGreaterThanOrEqual(0)
-  expect(at('needs you ')).toBeLessThan(at('#1319 '))
-  expect(at('#1319 ')).toBeLessThan(at('#1400 '))
-  expect(at('#1400 ')).toBeLessThan(at('waiting   '))
-  expect(at('waiting   ')).toBeLessThan(at('#1250 '))
-  expect(at('#1250 ')).toBeLessThan(at('done      '))
-  expect(at('done      ')).toBeLessThan(at('#1307 '))
+  expect(at('needs you ')).toBe(-1)
+  expect(texts.find((t) => String(t.text) === ' · 2 need you')?.props.color).toBe('ansi256(3)')
+  expect(at('#1319')).toBeGreaterThanOrEqual(0)
+  expect(at('#1319')).toBeLessThan(at('#1400'))
+  expect(at('#1400')).toBeLessThan(at('#1250'))
+  expect(at('#1250')).toBeLessThan(at('#1307'))
+  // Nothing selected: the bottom line is a bare dotted rule across the band.
+  expect(said.at(-1)).toBe('┈'.repeat(113))
+  // Three to a row; each column as wide as its longest chip and a gap of 3.
+  const rows = (await band.findAll({ type: 'Box' })).filter((b) => b.props.paddingLeft === 1)
+  expect(rows).toHaveLength(2)
 
   // x removes the selected chip from the repo's list, which every session of the repo reads.
+  const lines = async () => (await bandRows(band)).length
+  const before = await lines()
   await band.press({ key: 'pullywog-select-acme/pos-api#1250' })
+  // Selecting fills the bottom line and adds no row; an issue has no checks to word.
+  expect(await lines()).toBe(before)
+  expect((await bandRows(band)).at(-1)).toMatch(/^┈┈ #1250 kpark · 2d · o: open · c: copy link · x: remove ┈+$/)
   await band.press({ key: 'pullywog-x' })
   await clock.settle()
   expect((store['tracked.repo.acme/pos-api'] as { items: { number: number }[] }).items.map((t) => t.number)).toEqual([1307, 1319, 1400])
@@ -495,4 +521,35 @@ test('leaves a message without references to Claude Code', async ($, on) => {
   })
   const ui = await $.ui.mount(message('## Heading\nNo references, only a [link](https://x.y/#3).\n\n| Count |\n|---|\n| 12 |'))
   expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+})
+
+test('the band never draws wider than a narrow body, six to a row asked or not', { options: { bandPerRow: 6 } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const MINE = { ...PR, number: 1400, title: 'feat: export the day', url: 'https://github.com/acme/pos-api/pull/1400', author: { login: 'me' }, reviewDecision: null, latestReviews: { nodes: [] } }
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [1250, 1307, 1319, 1400].map((number) => ({ repo: 'acme/pos-api', number })) } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1250: ISSUE, n1307: MERGED, n1400: MINE } } }))))
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 80, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 75 },
+  } as never)
+  await clock.settle()
+  await clock.settle()
+  // 2 cells of indent sit before the top and bottom lines, 1 before the chip rows.
+  const fits = async () => {
+    const rows = await bandRows(band)
+    rows.forEach((r, i) => expect(r.length + (i === 0 || i === rows.length - 1 ? 2 : 1)).toBeLessThanOrEqual(75))
+    return rows
+  }
+  // Four chips do not fit one row of 75 cells: they wrap to more rows, none wider than the body.
+  expect((await fits()).length).toBeGreaterThan(3)
+  await band.press({ key: 'pullywog-select-acme/pos-api#1319' })
+  // Selected at 75 cells: keys go from the end, x: remove stays.
+  const bottom = (await fits()).at(-1)!
+  expect(bottom).toMatch(/x: remove/)
+  expect(bottom).not.toMatch(/c: copy link/)
 })
