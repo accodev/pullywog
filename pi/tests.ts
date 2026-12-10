@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
+  withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, toAsk, MAX_PARK_MS, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked,
 } from './prs.ts'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -360,6 +360,56 @@ test('a busy repo that does not change backs off to 5 min; a change brings it ba
   assert.equal(nextSched(e, waiting, false, 9).delay, FAST_MS)
 })
 
+test('a push, a review or a comment that changes no count still counts as a change', () => {
+  const waiting = (updated: string) => [{ at: 0, loading: false, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', updated }) }]
+  const s = nextSched(nextSched(undefined, waiting('2026-01-01T00:00:00Z'), false, 0), waiting('2026-01-01T00:00:00Z'), false, 1)
+  assert.equal(s.delay, 2 * FAST_MS)
+  assert.equal(nextSched(s, waiting('2026-01-01T00:05:00Z'), false, 2).delay, FAST_MS)
+})
+
+test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5 min have passed', () => {
+  const entries = new Map<string, Entry>([
+    ['acme/pos-api#1', { at: 0, loading: false, item: item({ number: 1, mergeState: 'UNKNOWN' }) }],
+    ['acme/pos-api#2', { at: 0, loading: false, item: item({ number: 2, state: 'MERGED' }) }],
+    ['acme/pos-api#3', { at: 0, loading: false, item: item({ number: 3, review: 'APPROVED', mergeState: 'CLEAN', checks: undefined }) }],
+  ])
+  const all = repoEntries(entries, 'acme/pos-api')
+  const s: Sched = { at: 0, delay: FAST_MS, print: '', errors: 0 }
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1), [])
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS), [1])
+  // The number asked for goes along on its repo's turn, settled or not; a merged one never does.
+  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS), [1, 3])
+  assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS), [])
+  assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS), [1, 3])
+  assert.deepEqual(toAsk(all, 2, true, s, 0), [2])
+  const tracked = [1, 2, 3].map((number) => ({ repo: 'acme/pos-api', number }))
+  const sched = new Map([['acme/pos-api', s]])
+  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, FAST_MS), [{ repo: 'acme/pos-api', numbers: [1] }])
+  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, SLOW_MS), [{ repo: 'acme/pos-api', numbers: [1, 3] }])
+})
+
+test('a reference first seen during a rate limit is asked after the reset, also in a repo that never polls', async () => {
+  let clock = 1_700_000_000_000
+  const cache = new Map<string, Entry>()
+  const sched = new Map<string, Sched>()
+  // #1307 is merged: its repo's schedule never comes round again.
+  cache.set(keyFor('acme/pos-api', 1307), { at: clock, loading: false, item: item({ number: 1307, state: 'MERGED' }) })
+  sched.set('acme/pos-api', nextSched(undefined, repoEntries(cache, 'acme/pos-api').map(([, e]) => e), false, clock))
+  assert.equal(sched.get('acme/pos-api')!.delay, Infinity)
+  // Another repo runs into the rate limit, reset 120 s ahead.
+  const limited = { status: 200, ok: true, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}', headers: { 'x-ratelimit-reset': String(clock / 1000 + 120) } }
+  const gql = githubClient(async () => ({ code: 0, stdout: 'tok\n', stderr: '' }), async () => limited, () => clock)
+  await gql('other/lib')
+  // #1320 is mentioned while parked: want leaves a placeholder and sends nothing.
+  const parked = gql.parkedUntil()
+  assert.ok(parked)
+  cache.set(keyFor('acme/pos-api', 1320), { at: clock, loading: false, error: rateMessage(parked) })
+  clock += 120_000
+  assert.equal(gql.parkedUntil(), 0)
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock), [1320])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock), [])
+})
+
 test('duePolls asks the tracked repos whose turn has come, never a merged PR', () => {
   const entries = new Map<string, Entry>([
     ['busy#1', { at: 0, loading: false, item: item({ number: 1, mergeState: 'UNKNOWN' }) }],
@@ -389,6 +439,9 @@ test('reads GitHub\'s rate limits: RATE_LIMITED, 403 and 429, retry-after and x-
   assert.deepEqual(rateLimit(200, { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset }, '{"data":{}}', '', now), { blocked: false, until: now + 600_000 })
   // gh: its stderr names the limit.
   assert.deepEqual(rateLimit(0, {}, '', 'gh: API rate limit exceeded for user', now), { blocked: true, until: undefined })
+  // A reset days ahead (a wrong clock, a bad header) parks for an hour at most.
+  assert.deepEqual(rateLimit(200, { 'x-ratelimit-reset': String(now / 1000 + 2 * 86_400) }, '{"errors":[{"type":"RATE_LIMITED"}]}', '', now), { blocked: true, until: now + MAX_PARK_MS })
+  assert.deepEqual(rateLimit(403, { 'retry-after': '7200' }, '{}', '', now), { blocked: true, until: now + MAX_PARK_MS })
 })
 
 test('githubClient reads github.com\'s token once, sends it only to GitHub, re-reads it on 401, and falls back to gh', async () => {

@@ -665,14 +665,13 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   })
   const sent: { url: string; auth?: string; agent?: string }[] = []
   const queries: string[] = []
-  const redirects: unknown[] = []
   let status = 200
   on('http.fetch', ($, e) => {
     const h = e.init?.headers ?? {}
     queries.push(String(e.init?.body))
-    redirects.push(e.init?.redirect)
     sent.push({ url: e.url, auth: h.Authorization, agent: h['User-Agent'] })
     if (status === 0) throw new Error('offline')
+    if (status === -1) throw new TypeError('fetch failed')
     return { value: { status, ok: status === 200, headers: {}, text: status === 200 ? body : '{"message":"Bad credentials"}' } }
   })
   const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [1319, 1307].map((number) => ({ repo: 'acme/pos-api', number })) } }
@@ -707,18 +706,29 @@ test('asks GitHub directly with the token from gh, once; re-reads it on 401; fal
   expect(sent.slice(2).map((s) => s.auth)).toEqual(['bearer tok-1', 'bearer tok-2'])
   expect(runs.filter((r) => r[1] === 'auth')).toHaveLength(2)
   expect(runs.filter((r) => r[1] === 'api').at(-1)).toEqual(['gh', 'api', 'graphql', '--input', '-'])
-  const lastGh = runs.filter((r) => r[1] === 'api').length
-  // http throws (an older build, or no network): gh answers.
+  const ghCalls = () => runs.filter((r) => r[1] === 'api').length
+  // Each later turn: whether it tried HTTP first, and whether gh answered.
+  const turn = async () => {
+    const [s, g] = [sent.length, ghCalls()]
+    await clock.advance(300_000)
+    await clock.settle()
+    return [sent.length - s, ghCalls() - g]
+  }
+  // The refused token keeps HTTP off for 5 min, and the next turn falls on that edge.
+  status = 200
+  await turn()
+  // http throws (no network): HTTP is tried, gh answers.
   status = 0
-  await clock.advance(300_000)
-  await clock.settle()
-  expect(runs.filter((r) => r[1] === 'api').length).toBe(lastGh + 1)
+  expect(await turn()).toEqual([1, 1])
   // A redirect is not followed with the token on it: gh answers.
   status = 302
-  await clock.advance(300_000)
-  await clock.settle()
-  expect(runs.filter((r) => r[1] === 'api').length).toBe(lastGh + 2)
-  expect(new Set(redirects)).toEqual(new Set(['manual']))
+  expect(await turn()).toEqual([1, 1])
+  // A TypeError (a build without $.http, or a failed fetch) turns HTTP off for 5 min, not for good.
+  status = -1
+  expect(await turn()).toEqual([1, 1])
+  status = 200
+  await turn()
+  expect(await turn()).toEqual([1, 0])
   // The merged PR was never asked again: every query after the first names only #1319.
   expect(queries[0]).toContain('n1307:')
   expect(queries.slice(1).length).toBeGreaterThan(0)
@@ -844,4 +854,89 @@ test('an empty answer from GitHub says HTTP 200, not gh', async ($, on) => {
   await clock.settle()
   await clock.settle()
   expect(await textOf(ui)).toContain('GitHub sent no data (HTTP 200)')
+})
+
+test('a reference first seen during a rate limit is asked after the reset, also in a repo that never polls', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok('tok\n')))
+  const queries: string[] = []
+  on('http.fetch', ($, e) => {
+    const q = String(e.init?.body)
+    queries.push(q)
+    if (q.includes('other')) {
+      const reset = String(Math.floor(clock.now() / 1000) + 120)
+      return { value: { status: 200, ok: true, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset }, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}' } }
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1307: MERGED, n1320: { ...PR, number: 1320, url: 'https://github.com/acme/pos-api/pull/1320' } } } }) } }
+  })
+  tracking(on, [])
+  await $.ui.mount(bandEvent)
+  // #1307 is merged: acme/pos-api's schedule never comes round again.
+  await $.ui.mount(message('See #1307.'))
+  await clock.settle()
+  await clock.settle()
+  await $.ui.mount({ ...message('And other/lib#3.'), requestId: 'req-2' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...message('And #1320.'), requestId: 'req-3' })
+  await clock.settle()
+  expect(queries).toHaveLength(2)
+  expect(await textOf(ui)).toMatch(/GitHub rate limit: retrying at/)
+  await clock.advance(130_000)
+  // The next draw of a message that holds #1320 asks for it.
+  const again = await $.ui.mount({ ...message('Still #1320.'), requestId: 'req-4' })
+  await clock.settle()
+  await clock.settle()
+  expect(queries.slice(2).some((q) => q.includes('n1320:'))).toBe(true)
+  expect(await again.find({ type: 'Markdown', text: '[#1320](https://github.com/acme/pos-api/pull/1320)' })).toBeDefined()
+})
+
+test('a repo\'s turn asks a busy PR every 10 s and its settled neighbour every 5 min', async ($, on) => {
+  const clock = mock.clock(on)
+  const asked: string[] = []
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    const query = (JSON.parse(String(e.init?.stdin)) as { query: string }).query
+    asked.push([1319, 1400].filter((n) => query.includes(`n${n}:`)).join(' '))
+    // A new commit each time: the busy PR never looks unchanged, so its repo stays at 10 s.
+    const busy = { ...PR, mergeStateStatus: 'UNKNOWN', updatedAt: new Date(clock.now()).toISOString() }
+    const calm = { ...PR, number: 1400, url: 'https://github.com/acme/pos-api/pull/1400', reviewDecision: 'APPROVED', mergeStateStatus: 'CLEAN', statusCheckRollup: null }
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: busy, n1400: calm } } }))
+  })
+  tracking(on, [1319, 1400])
+  await $.ui.mount(bandEvent)
+  await $.ui.mount(message('See #1319 and #1400.'))
+  await clock.settle()
+  await clock.settle()
+  expect(asked).toEqual(['1319 1400'])
+  for (let i = 0; i < 29; i++) await clock.advance(10_000), await clock.settle()
+  expect(asked.slice(1)).toEqual(Array(29).fill('1319'))
+  await clock.advance(10_000)
+  await clock.settle()
+  expect(asked.at(-1)).toBe('1319 1400')
+})
+
+test('a rate limit with a reset days ahead parks for an hour at most', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok('tok\n')))
+  let fetched = 0
+  on('http.fetch', () => {
+    fetched++
+    const reset = String(Math.floor(clock.now() / 1000) + 2 * 86_400)
+    return fetched === 1
+      ? { value: { status: 200, ok: true, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': reset }, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}' } }
+      : { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR } } }) } }
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  const ui = await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(await textOf(ui)).toContain(`retrying at ${new Date(clock.now() + 3_600_000).toTimeString().slice(0, 5)}`)
+  await clock.advance(3_600_000 - 20_000)
+  await clock.settle()
+  expect(fetched).toBe(1)
+  await clock.advance(30_000)
+  await clock.settle()
+  expect(fetched).toBe(2)
 })

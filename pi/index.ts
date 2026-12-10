@@ -6,7 +6,7 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, duePolls, entryDelay, FAST_MS, githubClient, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
+  BATCH, bandLines, duePolls, FAST_MS, githubClient, nextSched, toAsk, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, step,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
@@ -140,9 +140,8 @@ export default function pullywog(pi: ExtensionAPI) {
       if (!hit) cache.set(key, { at: now, loading: false, error: rateMessage(parked) })
       return
     }
-    // A known answer waits for its repo's turn, and then the whole repo goes in one query.
-    if (hit && !force && (entryDelay(hit) === Infinity || !isDue(sched.get(repo.toLowerCase()), now))) return
-    const numbers = hit && !force ? repoEntries(cache, repo).filter(([, e]) => entryDelay(e) < Infinity && !e.loading).map(([n]) => n) : [r.number]
+    const numbers = toAsk(repoEntries(cache, repo), r.number, force, sched.get(repo.toLowerCase()), now)
+    if (!numbers.length) return
     for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: now, loading: true })
     const queued = queue.get(repo) ?? new Set<number>()
     numbers.forEach((n) => queued.add(n))
@@ -163,7 +162,7 @@ export default function pullywog(pi: ExtensionAPI) {
     })
     queue.clear()
     const start = Date.now()
-    const clean = await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers)))
+    const clean = await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers, start)))
     for (const repo of new Set(jobs.map((j) => j.repo))) {
       const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
       sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start))
@@ -175,16 +174,18 @@ export default function pullywog(pi: ExtensionAPI) {
   }
 
   // Whether every number got an answer: a failure backs the repo off.
-  async function fetchChunk(repo: string, numbers: number[]): Promise<boolean> {
+  // `at`: when the query went, the time the repo's schedule counts from too, so a number of the
+  // busiest delay is due on the same turn as its repo.
+  async function fetchChunk(repo: string, numbers: number[], at: number): Promise<boolean> {
     // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
-    const fail = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error })
+    const fail = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error })
     try {
       // On the gh fallback the query goes in on stdin: a batch of 40 passes Windows' 32,767-character command line.
       const answer = readAnswer(repo, numbers, await graphql(query(repo, numbers)))
       viewer = answer.viewer ?? viewer
       for (const g of answer.got) {
         if (g.error) fail(g.number, g.error)
-        else cache.set(keyFor(repo, g.number), g.item ? { at: Date.now(), loading: false, item: g.item } : { at: Date.now(), loading: false, missing: true })
+        else cache.set(keyFor(repo, g.number), g.item ? { at, loading: false, item: g.item } : { at, loading: false, missing: true })
       }
       return answer.got.every((g) => !g.error)
     } catch (err) {

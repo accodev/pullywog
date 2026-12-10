@@ -14,6 +14,8 @@ type Item = {
   when: string
   // When it was opened, ISO, and for a PR its head and base branch.
   created?: string
+  // GitHub's updatedAt: a push, a review or a comment changes it.
+  updated?: string
   head?: string
   base?: string
   additions?: number
@@ -67,7 +69,7 @@ type Sched = { at: number; delay: number; print: string; errors: number }
 const printOne = (e: Entry | undefined) => {
   const i = e?.item
   if (!i) return e?.missing ? 'missing' : '?'
-  return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review].join(':')
+  return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review, i.updated].join(':')
 }
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
 function nextSched(prev: Sched | undefined, entries: Entry[], failed: boolean, at: number): Sched {
@@ -81,6 +83,17 @@ function nextSched(prev: Sched | undefined, entries: Entry[], failed: boolean, a
   return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
 }
 const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= s.delay
+// The numbers one ask of a reference sends. A known answer waits for its repo's turn, then the
+// repo goes in one query: the number asked for and each live one whose own answer has aged, so a
+// busy PR does not drag its settled neighbours along every 10 s. An entry with no answer yet (one
+// first seen during a rate limit) waits only on itself: its repo's schedule may never come round.
+function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, at: number): number[] {
+  const hit = entries.find(([n]) => n === number)?.[1]
+  if (hit?.loading) return []
+  if (!hit || force) return [number]
+  if (!hit.item && !hit.missing ? at - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, at)) return []
+  return entries.filter(([n, e]) => !e.loading && entryDelay(e) < Infinity && (n === number || at - e.at >= entryDelay(e))).map(([n]) => n)
+}
 // Each repo's schedule, by its lower-cased name: the band's timer and the transcript both obey it.
 const sched = new Map<string, Sched>()
 // The cached answers of one repo, by number.
@@ -88,11 +101,12 @@ function repoEntries(repo: string): [number, Entry][] {
   const prefix = `${repo.toLowerCase()}#`
   return [...cache].filter(([k]) => k.startsWith(prefix)).map(([k, e]): [number, Entry] => [Number(k.slice(prefix.length)), e]).sort((a, b) => a[0] - b[0])
 }
-// The mock clock of a test runs apart from Date.now: the timer and each flush note how far.
-let skew = 0
-const now = () => Date.now() + skew
+// How far $.clock runs from Date.now: about 0 in a session, far in a test's mock clock. The
+// schedule, the cache's ages and the rate limit all read now(), so they share one clock.
+let clockOffset = 0
+const now = () => Date.now() + clockOffset
 const syncClock = async ($: EngineInterface) => {
-  try { skew = (await $.clock.now()) - Date.now() } catch {}
+  try { clockOffset = (await $.clock.now()) - Date.now() } catch {}
 }
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
@@ -102,7 +116,11 @@ function duePolls(refs: Tracked[], at: number): { repo: string; numbers: number[
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
   for (const [repo, list] of byRepo) {
-    const live = list.filter((t) => entryDelay(lookup(t)) < Infinity && !lookup(t)?.loading)
+    // Each number waits for its own delay too: a busy PR does not drag a settled one along.
+    const live = list.filter((t) => {
+      const e = lookup(t)
+      return entryDelay(e) < Infinity && !e?.loading && (!e || at - e.at >= entryDelay(e))
+    })
     if (!live.length || !isDue(sched.get(repo.toLowerCase()), at)) continue
     due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
   }
@@ -482,14 +500,14 @@ function want($: EngineInterface, ref: Ref, force = false) {
   if (hit?.loading) return
   const at = now()
   if (at < parkedUntil) {
-    if (!hit) cache.set(key, { at: Date.now(), loading: false, error: rateMessage(parkedUntil) })
+    if (!hit) cache.set(key, { at, loading: false, error: rateMessage(parkedUntil) })
     return
   }
   // A known answer waits for its repo's turn, and then the whole repo goes in one query: a render
   // runs want for every reference it holds, and the timer redraws every message.
-  if (hit && !force && (entryDelay(hit) === Infinity || !isDue(sched.get(repo.toLowerCase()), at))) return
-  const numbers = hit && !force ? repoEntries(repo).filter(([, e]) => entryDelay(e) < Infinity && !e.loading).map(([n]) => n) : [ref.number]
-  for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: true })
+  const numbers = toAsk(repoEntries(repo), ref.number, force, sched.get(repo.toLowerCase()), at)
+  if (!numbers.length) return
+  for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: true })
   const queued = queue.get(repo) ?? new Set<number>()
   numbers.forEach((n) => queued.add(n))
   queue.set(repo, queued)
@@ -502,14 +520,14 @@ function want($: EngineInterface, ref: Ref, force = false) {
 
 const FIELDS = `
   __typename
-  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt mergedAt closedAt headRefName baseRefName
+  ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt updatedAt mergedAt closedAt headRefName baseRefName
     statusCheckRollup { contexts(first: 100) { totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
       nodes { __typename ... on CheckRun { name conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } }
     latestReviews(first: 20) { nodes { state author { login } } }
     reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
     reviewThreads(first: 100) { nodes { isResolved path line } }
     files(first: 4) { nodes { path additions deletions } } }
-  ... on Issue { number title url state stateReason author { login } comments { totalCount } createdAt closedAt }`
+  ... on Issue { number title url state stateReason author { login } comments { totalCount } createdAt updatedAt closedAt }`
 
 async function flush($: EngineInterface) {
   flushQueued = false
@@ -522,7 +540,7 @@ async function flush($: EngineInterface) {
   queue.clear()
   await syncClock($)
   const start = now()
-  const clean = await Promise.all(jobs.map(({ repo, chunk }) => fetchChunk($, repo, chunk)))
+  const clean = await Promise.all(jobs.map(({ repo, chunk }) => fetchChunk($, repo, chunk, start)))
   for (const repo of new Set(jobs.map((j) => j.repo))) {
     const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
     sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(repo).map(([, e]) => e), failed, start))
@@ -540,8 +558,6 @@ let directOffUntil = 0
 // GitHub's rate limit holds every request, through HTTP or gh, until then.
 let parkedUntil = 0
 let parks = 0
-// $ cannot be asked whether it has http: the first call that throws a TypeError says so.
-let noHttp = false
 const GRAPHQL_URL = 'https://api.github.com/graphql'
 // A token gh could not give, or one GitHub refuses again after a re-read, is asked for again after this.
 const TOKEN_RETRY_MS = 300_000
@@ -562,6 +578,8 @@ const currentToken = ($: EngineInterface) => (!token || (noToken && now() - toke
 // Repos that got a 401 on the same token share one re-read.
 const reread = ($: EngineInterface, used: Promise<string | null>) => (token === used ? readToken($) : token!)
 
+// The longest GitHub asks to wait: its primary limit resets every hour.
+const MAX_PARK_MS = 3_600_000
 const rateMessage = (until: number) => `GitHub rate limit: retrying at ${new Date(until).toTimeString().slice(0, 5)}`
 // GitHub's rate limits: the primary one answers 200 with a RATE_LIMITED error, a secondary one 403
 // or 429. `blocked`: the answer holds no data. `until`: when GitHub says to ask again, if it says.
@@ -573,7 +591,9 @@ function rateLimit(status: number, headers: Record<string, string>, stdout: stri
   if (!blocked && !empty) return undefined
   const retry = Number(headers['retry-after'])
   const reset = Number(headers['x-ratelimit-reset']) * 1000
-  return { blocked, until: retry > 0 ? at + retry * 1000 : reset > at ? reset : undefined }
+  const until = retry > 0 ? at + retry * 1000 : reset > at ? reset : undefined
+  // A wrong clock or a bad header should not park the session for days.
+  return { blocked, until: until === undefined ? undefined : Math.min(until, at + MAX_PARK_MS) }
 }
 
 type Out = { stdout: string; stderr: string; exitCode: number; limited?: number }
@@ -603,7 +623,7 @@ async function graphql($: EngineInterface, query: string): Promise<Out> {
     return { status: res.status, headers: res.headers ?? {}, out: { stdout: res.text, stderr, exitCode: res.ok ? 0 : 1 } }
   }
   const send = async (): Promise<Answer> => {
-    if (noHttp || now() < directOffUntil) return viaGh()
+    if (now() < directOffUntil) return viaGh()
     const used = currentToken($)
     const t = await used
     if (!t) return viaGh()
@@ -617,8 +637,9 @@ async function graphql($: EngineInterface, query: string): Promise<Out> {
       directOffUntil = now() + TOKEN_RETRY_MS
       return viaGh()
     } catch (err) {
-      // A missing $ call throws a TypeError: the build has no $.http, so the token is never read again.
-      if (err instanceof TypeError) noHttp = true
+      // A missing $ call throws a TypeError on a build without $.http. It also stands for a fetch
+      // that failed for a while, so it turns HTTP off only as long as a refused token does.
+      if (err instanceof TypeError) directOffUntil = now() + TOKEN_RETRY_MS
       return viaGh()
     }
   }
@@ -634,11 +655,13 @@ async function graphql($: EngineInterface, query: string): Promise<Out> {
 
 type GqlError = { message: string; type?: string; path?: (string | number)[] }
 // Whether every number got an answer: a failure backs the repo off.
-async function fetchChunk($: EngineInterface, repo: string, numbers: number[]): Promise<boolean> {
+// `at`: when the query went, the time the repo's schedule counts from too, so a number of the
+// busiest delay is due on the same turn as its repo.
+async function fetchChunk($: EngineInterface, repo: string, numbers: number[], at: number): Promise<boolean> {
   const [owner, name] = repo.split('/')
   const query = `query { viewer { login } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
   // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
-  const failOne = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: Date.now(), loading: false, error })
+  const failOne = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error })
   const fail = (error: string) => (numbers.forEach((n) => failOne(n, error)), false)
   try {
     const out = await graphql($, query)
@@ -656,8 +679,8 @@ async function fetchChunk($: EngineInterface, repo: string, numbers: number[]): 
     let clean = true
     for (const n of numbers) {
       const raw = found[`n${n}`]
-      if (raw) cache.set(keyFor(repo, n), { at: Date.now(), loading: false, item: toItem(repo, raw) })
-      else if (notFound.has(`n${n}`)) cache.set(keyFor(repo, n), { at: Date.now(), loading: false, missing: true })
+      if (raw) cache.set(keyFor(repo, n), { at, loading: false, item: toItem(repo, raw) })
+      else if (notFound.has(`n${n}`)) cache.set(keyFor(repo, n), { at, loading: false, missing: true })
       else {
         clean = false
         failOne(n, errors.find((e) => e.path?.[1] === `n${n}`)?.message ?? errors[0]?.message ?? `GitHub sent no data for #${n}`)
@@ -674,7 +697,7 @@ type Raw = {
   __typename: 'PullRequest' | 'Issue'
   number: number; title: string; url: string; state: string; isDraft?: boolean; stateReason?: string | null
   author?: { login: string } | null; additions?: number; deletions?: number; changedFiles?: number; reviewDecision?: string | null; mergeStateStatus?: string | null
-  createdAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
+  createdAt?: string; updatedAt?: string; mergedAt?: string | null; closedAt?: string | null; headRefName?: string | null; baseRefName?: string | null
   statusCheckRollup?: {
     contexts: {
       totalCount: number; checkRunCountsByState?: Count[]; statusContextCountsByState?: Count[]
@@ -703,7 +726,7 @@ function toItem(repo: string, raw: Raw): Item {
   if (raw.__typename === 'Issue') {
     const state = raw.state === 'OPEN' ? 'OPEN' : raw.stateReason === 'NOT_PLANNED' ? 'NOT_PLANNED' : 'COMPLETED'
     const when = state === 'OPEN' ? `opened ${ago(raw.createdAt)}` : `closed ${ago(raw.closedAt)}`
-    return { kind: 'issue', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when, created: raw.createdAt, comments: raw.comments?.totalCount ?? 0 }
+    return { kind: 'issue', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when, created: raw.createdAt, updated: raw.updatedAt, comments: raw.comments?.totalCount ?? 0 }
   }
   const contexts = raw.statusCheckRollup?.contexts
   const counts = [...(contexts?.checkRunCountsByState ?? []), ...(contexts?.statusContextCountsByState ?? [])]
@@ -718,7 +741,7 @@ function toItem(repo: string, raw: Raw): Item {
   const when = state === 'MERGED' ? `merged ${ago(raw.mergedAt)}` : state === 'CLOSED' ? `closed ${ago(raw.closedAt)}` : `opened ${ago(raw.createdAt)}`
   return {
     kind: 'pr', number: raw.number, repo, title: raw.title, url: raw.url, state, author, when,
-    created: raw.createdAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
+    created: raw.createdAt, updated: raw.updatedAt, head: raw.headRefName ?? undefined, base: raw.baseRefName ?? undefined,
     additions: raw.additions, deletions: raw.deletions, changedFiles: raw.changedFiles,
     review: raw.reviewDecision ?? undefined, mergeState: raw.mergeStateStatus ?? undefined, checks: { ok, failed, pending: Math.max(0, total - ok - failed), total }, failing,
     approvedBy: by('APPROVED'), changesBy: by('CHANGES_REQUESTED'),
