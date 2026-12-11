@@ -51,9 +51,25 @@ const SLOW_MS = 300_000
 // user wants to merge it the moment it can, so it skips the backoff. About 720 requests an hour
 // for each repo holding one.
 const MINE_MS = 5_000
+// Below this many GraphQL points left in the hour, the 5 s tier gives way to the 10 s one and its
+// backoff: other sessions and the user's own gh calls share the same 5000.
+const QUOTA_FLOOR = 1000
+// What GitHub's rateLimit field said on the last answer; resetAt in ms.
+type Quota = { remaining: number; resetAt: number }
+let quota: Quota | undefined
+const quotaLow = (q: Quota | undefined, at: number) => !!q && q.remaining < QUOTA_FLOOR && at < q.resetAt
+// Which PRs get the 5 s tier: the viewer's own, tracked in the band, while the quota holds. A
+// reference that only shows in a reply keeps the old tiers.
+type Mine = (i: Item) => boolean
+function mineOf(who: string, list: Tracked[], q: Quota | undefined, at: number): Mine {
+  if (!who || quotaLow(q, at)) return () => false
+  const keys = new Set(list.map((t) => keyFor(t.repo, t.number)))
+  return (i) => i.author === who && keys.has(keyFor(i.repo, i.number))
+}
+const mineNow = (at: number) => mineOf(viewer, tracked, quota, at)
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, who = viewer): number {
+function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, mine: Mine): number {
   if (!e) return 0
   // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
   if (e.access) return SLOW_MS
@@ -62,14 +78,15 @@ function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | un
   const i = e.item
   if (!i) return 0
   if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
-  if (i.kind === 'pr' && i.state === 'OPEN' && who && i.author === who && mergeHint(i, who) !== 'ready') return MINE_MS
+  // A yellow ⇡ can merge already: only a PR that cannot merge yet is worth 5 s.
+  if (i.kind === 'pr' && i.state === 'OPEN' && mine(i) && !['ready', 'unstable'].includes(mergeHint(i, i.author) ?? '')) return MINE_MS
   const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
   // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
   if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-const pollDelay = (entries: (Entry | undefined)[], who = viewer) => Math.min(Infinity, ...entries.map((e) => entryDelay(e, who)))
+const pollDelay = (entries: (Entry | undefined)[], mine: Mine) => Math.min(Infinity, ...entries.map((e) => entryDelay(e, mine)))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
@@ -81,12 +98,12 @@ const printOne = (e: Entry | undefined) => {
   return [i.number, i.state, i.checks?.ok, i.checks?.failed, i.checks?.pending, i.checks?.total, i.mergeState, i.review, i.updated].join(':')
 }
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
-function nextSched(prev: Sched | undefined, entries: Entry[], failed: boolean, at: number): Sched {
+function nextSched(prev: Sched | undefined, entries: Entry[], failed: boolean, at: number, mine: Mine): Sched {
   if (failed) {
     const errors = (prev?.errors ?? 0) + 1
     return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
   }
-  const base = pollDelay(entries)
+  const base = pollDelay(entries, mine)
   const print = entries.map(printOne).join(' ')
   const same = base === FAST_MS && !!prev && !prev.errors && prev.print === print
   return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
@@ -99,13 +116,13 @@ const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= s.delay
 // cannot read yet) waits only on itself: its repo's schedule may never come round, as a merged PR
 // makes it Infinity. A failure keeps its repo's backoff, or a timeout would be asked every 10 s.
 const waiting = (e: Entry, s: Sched | undefined) => !e.item && !e.missing && !s?.errors
-function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, at: number): number[] {
+function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, at: number, mine: Mine): number[] {
   const hit = entries.find(([n]) => n === number)?.[1]
   if (hit?.loading) return []
   if (!hit || force) return [number]
-  if (waiting(hit, s) ? at - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, at)) return []
+  if (waiting(hit, s) ? at - hit.at < entryDelay(hit, mine) : entryDelay(hit, mine) === Infinity || !isDue(s, at)) return []
   // A render asks for its numbers every second: a known one still goes only when its own delay has passed.
-  return entries.filter(([, e]) => !e.loading && entryDelay(e) < Infinity && at - e.at >= entryDelay(e)).map(([n]) => n)
+  return entries.filter(([, e]) => !e.loading && entryDelay(e, mine) < Infinity && at - e.at >= entryDelay(e, mine)).map(([n]) => n)
 }
 // Each repo's schedule, by its lower-cased name: the band's timer and the transcript both obey it.
 const sched = new Map<string, Sched>()
@@ -139,7 +156,7 @@ const syncClock = async ($: EngineInterface) => {
 }
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
-function duePolls(refs: Tracked[], at: number): { repo: string; numbers: number[] }[] {
+function duePolls(refs: Tracked[], at: number, mine: Mine): { repo: string; numbers: number[] }[] {
   const lookup = (t: Tracked) => withAccess(cache.get(keyFor(t.repo, t.number)))
   const byRepo = new Map<string, Tracked[]>()
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
@@ -148,7 +165,7 @@ function duePolls(refs: Tracked[], at: number): { repo: string; numbers: number[
     // Each number waits for its own delay too: a busy PR does not drag a settled one along.
     const live = list.filter((t) => {
       const e = lookup(t)
-      return entryDelay(e) < Infinity && !e?.loading && (!e || at - e.at >= entryDelay(e))
+      return entryDelay(e, mine) < Infinity && !e?.loading && (!e || at - e.at >= entryDelay(e, mine))
     })
     const s = sched.get(repo.toLowerCase())
     if (!live.length || !(isDue(s, at) || live.some((t) => !lookup(t) || waiting(lookup(t)!, s)))) continue
@@ -246,8 +263,10 @@ function loadTracked($: EngineInterface): Promise<void> {
     try {
       // MINE_MS: the busiest tier. A tick that finds no repo due sends nothing.
       $.clock.every(MINE_MS, async () => {
+        // Most sessions track nothing: no clock round trip every 5 s for them.
+        if (!tracked.length && !(access && cwdRepo === null)) return
         await syncClock($)
-        for (const d of duePolls(tracked, now())) d.numbers.forEach((number) => want($, { repo: d.repo, number, label: '' }))
+        for (const d of duePolls(tracked, now(), mineNow(now()))) d.numbers.forEach((number) => want($, { repo: d.repo, number, label: '' }))
         // Bare references wait for the folder's repo, which gh could not name while it was missing.
         if (access && cwdRepo === null) void cwdRepoNow($)
       })
@@ -613,7 +632,7 @@ function want($: EngineInterface, ref: Ref, force = false) {
   }
   // A known answer waits for its repo's turn, and then the whole repo goes in one query: a render
   // runs want for every reference it holds, and the timer redraws every message.
-  const numbers = toAsk(repoEntries(repo), ref.number, force, sched.get(repo.toLowerCase()), at)
+  const numbers = toAsk(repoEntries(repo), ref.number, force, sched.get(repo.toLowerCase()), at, mineNow(at))
   if (!numbers.length) return
   for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: true })
   const queued = queue.get(repo) ?? new Set<number>()
@@ -651,7 +670,7 @@ async function flush($: EngineInterface) {
   const clean = await Promise.all(jobs.map(({ repo, chunk }) => fetchChunk($, repo, chunk, start)))
   for (const repo of new Set(jobs.map((j) => j.repo))) {
     const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
-    sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(repo).map(([, e]) => e), failed, start))
+    sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(repo).map(([, e]) => e), failed, start, mineNow(start)))
   }
   $.ui.invalidate('ui.render')
 }
@@ -767,7 +786,7 @@ type GqlError = { message: string; type?: string; path?: (string | number)[] }
 // busiest delay is due on the same turn as its repo.
 async function fetchChunk($: EngineInterface, repo: string, numbers: number[], at: number): Promise<boolean> {
   const [owner, name] = repo.split('/')
-  const query = `query { viewer { login } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
+  const query = `query { viewer { login } rateLimit { remaining resetAt } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
   // A failure keeps the last good answer on the chip and the card, and only marks it for a retry.
   const failOne = (n: number, error: string) => cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at, loading: false, error })
   const fail = (error: string) => (numbers.forEach((n) => failOne(n, error)), false)
@@ -783,10 +802,12 @@ async function fetchChunk($: EngineInterface, repo: string, numbers: number[], a
     const a = out.limited ? undefined : classifyAccess(out)
     if (a) return denied(a)
     if (out.limited && out.exitCode !== 0) return fail(out.stderr)
-    const read = readGh<{ data?: { viewer?: { login: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.exitCode)
+    const read = readGh<{ data?: { viewer?: { login: string } | null; rateLimit?: { remaining: number; resetAt: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.exitCode)
     if ('error' in read) return fail(read.error)
     const body = read.body
     viewer = body.data?.viewer?.login ?? viewer
+    const rl = body.data?.rateLimit
+    if (rl) quota = { remaining: rl.remaining, resetAt: Date.parse(rl.resetAt) }
     const found = body.data?.repository
     const errors = body.errors ?? []
     if (found) setAccess($, undefined)
@@ -1114,6 +1135,8 @@ export const register: Register = (on, options) => {
     const refs = parsed.flatMap(blockRefs)
     if (!refs.length) return next(e)
     remember(e.requestId, refs)
+    // The band's timer skips the clock when nothing is tracked: a reply keeps it in step itself.
+    await syncClock($)
     for (const r of refs) want($, r)
 
     const { Box, Text, Markdown, Link } = $.ui.resolve(e)

@@ -51,9 +51,24 @@ export const SLOW_MS = 300_000
 // user wants to merge it the moment it can, so it skips the backoff. About 720 requests an hour
 // for each repo holding one.
 export const MINE_MS = 5_000
+// Below this many GraphQL points left in the hour, the 5 s tier gives way to the 10 s one and its
+// backoff: other sessions and the user's own gh calls share the same 5000.
+export const QUOTA_FLOOR = 1000
+// What GitHub's rateLimit field said on the last answer; resetAt in ms.
+export type Quota = { remaining: number; resetAt: number }
+export const quotaLow = (q: Quota | undefined, now: number) => !!q && q.remaining < QUOTA_FLOOR && now < q.resetAt
+// Which PRs get the 5 s tier: the viewer's own, tracked in the band, while the quota holds. A
+// reference that only shows in a reply keeps the old tiers.
+export type Mine = (i: Item) => boolean
+export const NOBODY: Mine = () => false
+export function mineOf(viewer: string, tracked: Tracked[], quota: Quota | undefined, now: number): Mine {
+  if (!viewer || quotaLow(quota, now)) return NOBODY
+  const keys = new Set(tracked.map((t) => keyFor(t.repo, t.number)))
+  return (i) => i.author === viewer && keys.has(keyFor(i.repo, i.number))
+}
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, who = ''): number {
+export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, mine: Mine): number {
   if (!e) return 0
   // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
   if (e.access) return SLOW_MS
@@ -62,14 +77,15 @@ export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access
   const i = e.item
   if (!i) return 0
   if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
-  if (i.kind === 'pr' && i.state === 'OPEN' && who && i.author === who && mergeHint(i, who) !== 'ready') return MINE_MS
+  // A yellow ⇡ can merge already: only a PR that cannot merge yet is worth 5 s.
+  if (i.kind === 'pr' && i.state === 'OPEN' && mine(i) && !['ready', 'unstable'].includes(mergeHint(i, i.author) ?? '')) return MINE_MS
   const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
   // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
   if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], viewer = '') => Math.min(Infinity, ...entries.map((e) => entryDelay(e, viewer)))
+export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], mine: Mine) => Math.min(Infinity, ...entries.map((e) => entryDelay(e, mine)))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
@@ -82,12 +98,12 @@ const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | unde
 }
 export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => entries.map(printOne).join(' ')
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
-export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number, viewer = ''): Sched {
+export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number, mine: Mine): Sched {
   if (failed) {
     const errors = (prev?.errors ?? 0) + 1
     return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
   }
-  const base = pollDelay(entries, viewer)
+  const base = pollDelay(entries, mine)
   const print = printOf(entries)
   const same = base === FAST_MS && !!prev && !prev.errors && prev.print === print
   return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
@@ -101,13 +117,13 @@ export const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= 
 // cannot read yet) waits only on itself: its repo's schedule may never come round, as a merged PR
 // makes it Infinity. A failure keeps its repo's backoff, or a timeout would be asked every 10 s.
 const waiting = (e: Entry, s: Sched | undefined) => !e.item && !e.missing && !s?.errors
-export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number, viewer = ''): number[] {
+export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number, mine: Mine): number[] {
   const hit = entries.find(([n]) => n === number)?.[1]
   if (hit?.loading) return []
   if (!hit || force) return [number]
-  if (waiting(hit, s) ? now - hit.at < entryDelay(hit, viewer) : entryDelay(hit, viewer) === Infinity || !isDue(s, now)) return []
+  if (waiting(hit, s) ? now - hit.at < entryDelay(hit, mine) : entryDelay(hit, mine) === Infinity || !isDue(s, now)) return []
   // A render asks for its numbers every second: a known one still goes only when its own delay has passed.
-  return entries.filter(([, e]) => !e.loading && entryDelay(e, viewer) < Infinity && now - e.at >= entryDelay(e, viewer)).map(([n]) => n)
+  return entries.filter(([, e]) => !e.loading && entryDelay(e, mine) < Infinity && now - e.at >= entryDelay(e, mine)).map(([n]) => n)
 }
 
 // The cached answers of one repo, by number, for the schedule and for asking the whole repo at once.
@@ -117,7 +133,7 @@ export function repoEntries(cache: Map<string, Entry>, repo: string): [number, E
 }
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
-export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number, viewer = ''): { repo: string; numbers: number[] }[] {
+export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number, mine: Mine): { repo: string; numbers: number[] }[] {
   const byRepo = new Map<string, Tracked[]>()
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
@@ -125,7 +141,7 @@ export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefi
     // Each number waits for its own delay too: a busy PR does not drag a settled one along.
     const live = list.filter((t) => {
       const e = lookup(t)
-      return entryDelay(e, viewer) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e, viewer))
+      return entryDelay(e, mine) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e, mine))
     })
     const s = sched.get(repo.toLowerCase())
     if (!live.length || !(isDue(s, now) || live.some((t) => !lookup(t) || waiting(lookup(t)!, s)))) continue
@@ -404,7 +420,7 @@ export const FIELDS = `
 
 export function query(repo: string, numbers: number[]) {
   const [owner, name] = repo.split('/')
-  return `query { viewer { login } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
+  return `query { viewer { login } rateLimit { remaining resetAt } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
 }
 
 type Count = { state: string; count: number }
@@ -478,19 +494,22 @@ export type GqlError = { message: string; type?: string; path?: (string | number
 export type Got = { number: number; item?: Item; missing?: true; error?: string }
 // GitHub's answer for one repo's numbers. Only a NOT_FOUND on a number's own alias makes it no
 // reference: a null from a timeout on a large statusCheckRollup, or SAML, is a failure to retry.
-export function readAnswer(repo: string, numbers: number[], out: RunOut): { viewer?: string; got: Got[] } {
+export function readAnswer(repo: string, numbers: number[], out: RunOut): { viewer?: string; quota?: Quota; got: Got[] } {
   const fail = (error: string) => ({ got: numbers.map((number) => ({ number, error })) })
   if (out.limited && out.code !== 0) return fail(out.stderr)
-  const read = readGh<{ data?: { viewer?: { login: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.code)
+  const read = readGh<{ data?: { viewer?: { login: string } | null; rateLimit?: { remaining: number; resetAt: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.code)
   if ('error' in read) return fail(read.error)
   const body = read.body
   const viewer = body.data?.viewer?.login
+  const rl = body.data?.rateLimit
+  const quota = rl ? { quota: { remaining: rl.remaining, resetAt: Date.parse(rl.resetAt) } } : {}
   const found = body.data?.repository
   const errors = body.errors ?? []
-  if (!found) return { viewer, ...fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`})`) }
+  if (!found) return { viewer, ...quota, ...fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`})`) }
   const notFound = new Set(errors.filter((e) => e.type === 'NOT_FOUND').map((e) => e.path?.[1]))
   return {
     viewer,
+    ...quota,
     got: numbers.map((number): Got => {
       const raw = found[`n${number}`]
       if (raw) return { number, item: toItem(repo, raw) }

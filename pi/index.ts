@@ -6,7 +6,7 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, helpLines, claimLabel, noteHandler, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, MINE_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
+  BATCH, bandLines, helpLines, claimLabel, noteHandler, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, MINE_MS, mineOf, type Quota, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
@@ -89,6 +89,7 @@ export default function pullywog(pi: ExtensionAPI) {
   // The session folder's GitHub repo: undefined until asked, null when it has none.
   let cwdRepo: string | null | undefined
   let viewer = ''
+  let quota: Quota | undefined
   const cache = new Map<string, Entry>()
   const queue = new Map<string, Set<number>>()
   let flushQueued = false
@@ -175,7 +176,7 @@ export default function pullywog(pi: ExtensionAPI) {
       if (!hit) cache.set(key, { at: now, loading: false, error: rateMessage(parked) })
       return
     }
-    const numbers = toAsk(repoEntries(cache, repo), r.number, force, sched.get(repo.toLowerCase()), now, viewer)
+    const numbers = toAsk(repoEntries(cache, repo), r.number, force, sched.get(repo.toLowerCase()), now, mineOf(viewer, tracked, quota, now))
     if (!numbers.length) return
     for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: now, loading: true })
     const queued = queue.get(repo) ?? new Set<number>()
@@ -200,7 +201,7 @@ export default function pullywog(pi: ExtensionAPI) {
     const clean = await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers, start)))
     for (const repo of new Set(jobs.map((j) => j.repo))) {
       const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
-      sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start, viewer))
+      sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start, mineOf(viewer, tracked, quota, start)))
     }
     const answered = jobs.some((j) => j.numbers.some((n) => asked.delete(keyFor(j.repo, n))))
     // Pi keeps each message's drawn lines: invalidating them runs the transformer again.
@@ -227,6 +228,7 @@ export default function pullywog(pi: ExtensionAPI) {
       }
       const answer = readAnswer(repo, numbers, out)
       viewer = answer.viewer ?? viewer
+      quota = answer.quota ?? quota
       if (answer.got.some((g) => !g.error)) setAccess(undefined)
       for (const g of answer.got) {
         if (g.error) fail(g.number, g.error)
@@ -531,7 +533,7 @@ export default function pullywog(pi: ExtensionAPI) {
     timers = [
       setInterval(reread, SHARED_READ_MS),
       setInterval(() => {
-        for (const d of duePolls(tracked, lookup, sched, Date.now(), viewer)) d.numbers.forEach((number) => want({ repo: d.repo, number }))
+        for (const d of duePolls(tracked, lookup, sched, Date.now(), mineOf(viewer, tracked, quota, Date.now()))) d.numbers.forEach((number) => want({ repo: d.repo, number }))
         // Bare references wait for the folder's repo, which gh could not name while it was missing.
         if (access && cwdRepo === null) void askRepo()
       // MINE_MS: the busiest tier. A tick that finds no repo due sends nothing.

@@ -4,7 +4,7 @@ import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, linkFormats, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, MINE_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
+  HELP_WIDTH, USAGE, NOBODY, mineOf, quotaLow, QUOTA_FLOOR, type Mine, type Quota, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, MINE_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -401,20 +401,20 @@ test('a known answer waits for its repo\'s turn; an unknown repo is due at once'
 test('pollDelay: 10 s while a PR is busy, 5 min once settled, never for a merged one', () => {
   const at = { at: 0, loading: false }
   const e = (over: Partial<Item>) => ({ ...at, item: item({ checks: { ok: 1, failed: 0, pending: 0, total: 1 }, review: 'APPROVED', mergeState: 'CLEAN', ...over }) })
-  assert.equal(entryDelay(e({})), SLOW_MS)
-  assert.equal(entryDelay(e({ checks: { ok: 1, failed: 0, pending: 1, total: 2 } })), FAST_MS)
-  assert.equal(entryDelay(e({ mergeState: 'UNKNOWN' })), FAST_MS)
-  assert.equal(entryDelay(e({ mergeState: undefined })), SLOW_MS)
-  assert.equal(entryDelay(e({ review: 'REVIEW_REQUIRED' })), FAST_MS)
-  assert.equal(entryDelay(e({ state: 'DRAFT', mergeState: 'UNKNOWN' })), FAST_MS)
-  assert.equal(entryDelay(e({ state: 'MERGED', mergeState: 'UNKNOWN' })), Infinity)
-  assert.equal(entryDelay(e({ state: 'CLOSED', mergeState: 'UNKNOWN' })), SLOW_MS)
-  assert.equal(entryDelay(e({ kind: 'issue', review: 'REVIEW_REQUIRED' })), SLOW_MS)
-  assert.equal(entryDelay({ ...at, error: 'x' }), ERROR_TTL_MS)
-  assert.equal(entryDelay({ ...at, missing: true }), Infinity)
-  assert.equal(pollDelay([e({}), e({ mergeState: 'UNKNOWN' }), e({ state: 'MERGED' })]), FAST_MS)
-  assert.equal(pollDelay([e({}), e({ state: 'MERGED' })]), SLOW_MS)
-  assert.equal(pollDelay([e({ state: 'MERGED' })]), Infinity)
+  assert.equal(entryDelay(e({}), NOBODY), SLOW_MS)
+  assert.equal(entryDelay(e({ checks: { ok: 1, failed: 0, pending: 1, total: 2 } }), NOBODY), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: 'UNKNOWN' }), NOBODY), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: undefined }), NOBODY), SLOW_MS)
+  assert.equal(entryDelay(e({ review: 'REVIEW_REQUIRED' }), NOBODY), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'DRAFT', mergeState: 'UNKNOWN' }), NOBODY), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'MERGED', mergeState: 'UNKNOWN' }), NOBODY), Infinity)
+  assert.equal(entryDelay(e({ state: 'CLOSED', mergeState: 'UNKNOWN' }), NOBODY), SLOW_MS)
+  assert.equal(entryDelay(e({ kind: 'issue', review: 'REVIEW_REQUIRED' }), NOBODY), SLOW_MS)
+  assert.equal(entryDelay({ ...at, error: 'x' }, NOBODY), ERROR_TTL_MS)
+  assert.equal(entryDelay({ ...at, missing: true }, NOBODY), Infinity)
+  assert.equal(pollDelay([e({}), e({ mergeState: 'UNKNOWN' }), e({ state: 'MERGED' })], NOBODY), FAST_MS)
+  assert.equal(pollDelay([e({}), e({ state: 'MERGED' })], NOBODY), SLOW_MS)
+  assert.equal(pollDelay([e({ state: 'MERGED' })], NOBODY), Infinity)
 })
 
 test('a busy repo that does not change backs off to 5 min; a change brings it back to 10 s; errors back off too', () => {
@@ -422,40 +422,90 @@ test('a busy repo that does not change backs off to 5 min; a change brings it ba
   const waiting = [{ ...at, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 1, total: 2 } }) }]
   const delays: number[] = []
   let s: Sched | undefined
-  for (let i = 0; i < 7; i++) delays.push((s = nextSched(s, waiting, false, i)).delay)
+  for (let i = 0; i < 7; i++) delays.push((s = nextSched(s, waiting, false, i, NOBODY)).delay)
   assert.deepEqual(delays, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS, 8 * FAST_MS, 16 * FAST_MS, SLOW_MS, SLOW_MS])
   const moved = [{ ...at, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 2, failed: 0, pending: 0, total: 2 } }) }]
-  assert.equal(nextSched(s, moved, false, 8).delay, FAST_MS)
+  assert.equal(nextSched(s, moved, false, 8, NOBODY).delay, FAST_MS)
   const settled = [{ ...at, item: item({ review: 'APPROVED', mergeState: 'CLEAN', checks: { ok: 2, failed: 0, pending: 0, total: 2 } }) }]
-  assert.equal(nextSched(s, settled, false, 8).delay, SLOW_MS)
+  assert.equal(nextSched(s, settled, false, 8, NOBODY).delay, SLOW_MS)
   const errs: number[] = []
-  let e: Sched | undefined = nextSched(undefined, waiting, false, 0)
-  for (let i = 0; i < 7; i++) errs.push((e = nextSched(e, waiting, true, i)).delay)
+  let e: Sched | undefined = nextSched(undefined, waiting, false, 0, NOBODY)
+  for (let i = 0; i < 7; i++) errs.push((e = nextSched(e, waiting, true, i, NOBODY)).delay)
   assert.deepEqual(errs, [ERROR_TTL_MS, 2 * ERROR_TTL_MS, 4 * ERROR_TTL_MS, 8 * ERROR_TTL_MS, 16 * ERROR_TTL_MS, SLOW_MS, SLOW_MS])
-  assert.equal(nextSched(e, waiting, false, 9).delay, FAST_MS)
+  assert.equal(nextSched(e, waiting, false, 9, NOBODY).delay, FAST_MS)
 })
 
-test('your own PR that cannot merge yet is asked every 5 s with no backoff; someone else\'s backs off; ready leaves the tier', () => {
+// The viewer's PRs #1319 and #2 tracked in the band, with plenty of quota left.
+const TRACKED: Tracked[] = [{ repo: 'acme/pos-api', number: 1319 }, { repo: 'acme/pos-api', number: 2 }]
+const ME: Mine = mineOf('me', TRACKED, { remaining: 4000, resetAt: 3_600_000 }, 0)
+
+test('your own tracked PR that cannot merge yet is asked every 5 s with no backoff; a ready or yellow one leaves the tier', () => {
   const at = { at: 0, loading: false }
   const own = (over: Partial<Item>) => [{ ...at, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', ...over }) }]
   let s: Sched | undefined
   // 30 minutes of unchanged answers.
-  for (let i = 0; i < 360; i++) assert.equal((s = nextSched(s, own({}), false, i * MINE_MS, 'me')).delay, MINE_MS)
-  for (const m of ['DIRTY', 'UNSTABLE', 'UNKNOWN', 'BEHIND']) assert.equal(entryDelay(own({ mergeState: m })[0], 'me'), MINE_MS)
+  for (let i = 0; i < 360; i++) assert.equal((s = nextSched(s, own({}), false, i * MINE_MS, ME)).delay, MINE_MS)
+  for (const m of ['DIRTY', 'BLOCKED', 'UNKNOWN', 'BEHIND']) assert.equal(entryDelay(own({ mergeState: m })[0], ME), MINE_MS)
+  // UNSTABLE draws a yellow ⇡: it can merge, so it goes back to the busy tier.
+  assert.equal(entryDelay(own({ mergeState: 'UNSTABLE' })[0], ME), FAST_MS)
+  // Unknown viewer, a draft, a ready or a merged PR: the old tiers.
+  assert.equal(nextSched(undefined, own({}), false, 0, NOBODY).delay, FAST_MS)
+  assert.equal(entryDelay(own({ state: 'DRAFT' })[0], ME), FAST_MS)
+  assert.equal(nextSched(s, own({ review: 'APPROVED', mergeState: 'CLEAN' }), false, 0, ME).delay, SLOW_MS)
+  assert.equal(entryDelay(own({ state: 'MERGED' })[0], ME), Infinity)
+  // The repo goes on its turn only; a settled neighbour waits for its own 5 minutes.
+  const entries: [number, Entry][] = [[1319, own({})[0]!], [2, { ...at, item: item({ number: 2 }) }]]
+  const sched: Sched = { at: 0, delay: MINE_MS, print: '', errors: 0 }
+  assert.deepEqual(toAsk(entries, 1319, false, sched, MINE_MS - 1, ME), [])
+  assert.deepEqual(toAsk(entries, 1319, false, sched, MINE_MS, ME), [1319])
+})
+
+test('someone else\'s PR backs off when it is alone in its repo', () => {
   const theirs: number[] = []
   let t: Sched | undefined
-  for (let i = 0; i < 7; i++) theirs.push((t = nextSched(t, own({ author: 'other' }), false, i, 'me')).delay)
+  const other = [{ at: 0, loading: false, item: item({ author: 'other', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED' }) }]
+  for (let i = 0; i < 7; i++) theirs.push((t = nextSched(t, other, false, i, ME)).delay)
   assert.deepEqual(theirs, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS, 8 * FAST_MS, 16 * FAST_MS, SLOW_MS, SLOW_MS])
-  // Unknown viewer, a draft, a ready or a merged PR: the old tiers.
-  assert.equal(nextSched(undefined, own({}), false, 0).delay, FAST_MS)
-  assert.equal(entryDelay(own({ state: 'DRAFT' })[0], 'me'), FAST_MS)
-  assert.equal(nextSched(s, own({ review: 'APPROVED', mergeState: 'CLEAN' }), false, 0, 'me').delay, SLOW_MS)
-  assert.equal(entryDelay(own({ state: 'MERGED' })[0], 'me'), Infinity)
-  // The repo goes on its turn only; a settled neighbour waits for its own 5 minutes.
-  const entries: [number, Entry][] = [[1, own({})[0]!], [2, { ...at, item: item({ number: 2 }) }]]
-  const sched: Sched = { at: 0, delay: MINE_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS - 1, 'me'), [])
-  assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS, 'me'), [1])
+})
+
+test('a repo with your 5 s PR next to someone else\'s goes every 5 s, but asks theirs only when its own delay has passed', () => {
+  const at = { at: 0, loading: false }
+  const mine = { ...at, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED' }) }
+  const theirs = { ...at, item: item({ number: 2, author: 'other', review: 'APPROVED', mergeState: 'CLEAN', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }
+  const entries: [number, Entry][] = [[1319, mine], [2, theirs]]
+  const s = nextSched(undefined, [mine, theirs], false, 0, ME)
+  assert.equal(s.delay, MINE_MS)
+  assert.deepEqual(toAsk(entries, 2, false, s, MINE_MS, ME), [1319])
+  assert.deepEqual(toAsk(entries, 2, false, s, SLOW_MS, ME), [1319, 2])
+  const lookup = (t: Tracked) => entries.find(([n]) => n === t.number)?.[1]
+  assert.deepEqual(duePolls(TRACKED, lookup, new Map([['acme/pos-api', s]]), MINE_MS, ME), [{ repo: 'acme/pos-api', numbers: [1319] }])
+})
+
+test('only tracked references get 5 s: your PR that only shows in a reply keeps the old tiers', () => {
+  const own = { at: 0, loading: false, item: item({ number: 77, author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }
+  assert.equal(entryDelay(own, ME), FAST_MS)
+  assert.equal(entryDelay(own, mineOf('me', [{ repo: 'ACME/pos-api', number: 77 }], undefined, 0)), MINE_MS)
+})
+
+test('a GitHub quota below 1000 points drops the 5 s tier to 10 s with its backoff, until it recovers or resets', () => {
+  const own = [{ at: 0, loading: false, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }]
+  const low: Quota = { remaining: QUOTA_FLOOR - 1, resetAt: 3_600_000 }
+  assert.equal(quotaLow(low, 0), true)
+  assert.equal(quotaLow({ ...low, remaining: QUOTA_FLOOR }, 0), false)
+  assert.equal(quotaLow(low, 3_600_000), false)
+  assert.equal(quotaLow(undefined, 0), false)
+  const delays: number[] = []
+  let s: Sched | undefined
+  for (let i = 0; i < 3; i++) delays.push((s = nextSched(s, own, false, i, mineOf('me', TRACKED, low, i))).delay)
+  assert.deepEqual(delays, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS])
+  assert.equal(nextSched(s, own, false, 3, mineOf('me', TRACKED, { ...low, remaining: 4000 }, 3)).delay, MINE_MS)
+  assert.equal(nextSched(s, own, false, 3_600_000, mineOf('me', TRACKED, low, 3_600_000)).delay, MINE_MS)
+})
+
+test('readAnswer reads the quota GitHub sends with each query', () => {
+  const stdout = JSON.stringify({ data: { viewer: { login: 'me' }, rateLimit: { remaining: 812, resetAt: '2026-01-01T01:00:00Z' }, repository: { n1: null } } })
+  assert.deepEqual(readAnswer('acme/pos-api', [1], { stdout, stderr: '', code: 0 }).quota, { remaining: 812, resetAt: Date.parse('2026-01-01T01:00:00Z') })
+  assert.ok(query('acme/pos-api', [1]).includes('rateLimit { remaining resetAt }'))
 })
 
 test('c copies the title and number, then the link; the rich text links the title, then names the repo', () => {
@@ -468,9 +518,9 @@ test('c copies the title and number, then the link; the rich text links the titl
 
 test('a push, a review or a comment that changes no count still counts as a change', () => {
   const waiting = (updated: string) => [{ at: 0, loading: false, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', updated }) }]
-  const s = nextSched(nextSched(undefined, waiting('2026-01-01T00:00:00Z'), false, 0), waiting('2026-01-01T00:00:00Z'), false, 1)
+  const s = nextSched(nextSched(undefined, waiting('2026-01-01T00:00:00Z'), false, 0, NOBODY), waiting('2026-01-01T00:00:00Z'), false, 1, NOBODY)
   assert.equal(s.delay, 2 * FAST_MS)
-  assert.equal(nextSched(s, waiting('2026-01-01T00:05:00Z'), false, 2).delay, FAST_MS)
+  assert.equal(nextSched(s, waiting('2026-01-01T00:05:00Z'), false, 2, NOBODY).delay, FAST_MS)
 })
 
 test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5 min have passed', () => {
@@ -481,17 +531,17 @@ test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5
   ])
   const all = repoEntries(entries, 'acme/pos-api')
   const s: Sched = { at: 0, delay: FAST_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1), [])
-  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS), [1])
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1, NOBODY), [])
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS, NOBODY), [1])
   // A render that asks for the settled number does not send it before its own 5 min; a merged one never goes.
-  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS), [1])
-  assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS), [])
-  assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS), [1, 3])
-  assert.deepEqual(toAsk(all, 2, true, s, 0), [2])
+  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS, NOBODY), [1])
+  assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS, NOBODY), [])
+  assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS, NOBODY), [1, 3])
+  assert.deepEqual(toAsk(all, 2, true, s, 0, NOBODY), [2])
   const tracked = [1, 2, 3].map((number) => ({ repo: 'acme/pos-api', number }))
   const sched = new Map([['acme/pos-api', s]])
-  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, FAST_MS), [{ repo: 'acme/pos-api', numbers: [1] }])
-  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, SLOW_MS), [{ repo: 'acme/pos-api', numbers: [1, 3] }])
+  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, FAST_MS, NOBODY), [{ repo: 'acme/pos-api', numbers: [1] }])
+  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, SLOW_MS, NOBODY), [{ repo: 'acme/pos-api', numbers: [1, 3] }])
 })
 
 test('a reference first seen during a rate limit is asked after the reset, also in a repo that never polls', async () => {
@@ -500,7 +550,7 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   const sched = new Map<string, Sched>()
   // #1307 is merged: its repo's schedule never comes round again.
   cache.set(keyFor('acme/pos-api', 1307), { at: clock, loading: false, item: item({ number: 1307, state: 'MERGED' }) })
-  sched.set('acme/pos-api', nextSched(undefined, repoEntries(cache, 'acme/pos-api').map(([, e]) => e), false, clock))
+  sched.set('acme/pos-api', nextSched(undefined, repoEntries(cache, 'acme/pos-api').map(([, e]) => e), false, clock, NOBODY))
   assert.equal(sched.get('acme/pos-api')!.delay, Infinity)
   // Another repo runs into the rate limit, reset 120 s ahead.
   const limited = { status: 200, ok: true, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}', headers: { 'x-ratelimit-reset': String(clock / 1000 + 120) } }
@@ -512,20 +562,20 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   cache.set(keyFor('acme/pos-api', 1320), { at: clock, loading: false, error: rateMessage(parked) })
   clock += 120_000
   assert.equal(gql.parkedUntil(), 0)
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock), [1320])
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock), [])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock, NOBODY), [1320])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock, NOBODY), [])
 })
 
 test('a number that never got an answer and keeps failing backs off with its repo', () => {
   const failing: [number, Entry][] = [[5, { at: 0, loading: false, error: 'timeout' }]]
   const s: Sched = { at: 0, delay: 160_000, print: '', errors: 5 }
-  assert.deepEqual(toAsk(failing, 5, false, s, 10_000), [])
-  assert.deepEqual(toAsk(failing, 5, false, s, 160_000), [5])
-  assert.deepEqual(duePolls([{ repo: 'acme/pos-api', number: 5 }], () => failing[0]![1], new Map([['acme/pos-api', s]]), 10_000), [])
+  assert.deepEqual(toAsk(failing, 5, false, s, 10_000, NOBODY), [])
+  assert.deepEqual(toAsk(failing, 5, false, s, 160_000, NOBODY), [5])
+  assert.deepEqual(duePolls([{ repo: 'acme/pos-api', number: 5 }], () => failing[0]![1], new Map([['acme/pos-api', s]]), 10_000, NOBODY), [])
   // gh cannot read GitHub yet: no failure, so the gray ? is checked again after 5 min, not every 10 s.
   const unread: [number, Entry][] = [[5, { at: 0, loading: false, error: 'gh: not logged in' }]]
   const fine: Sched = { at: 0, delay: SLOW_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(unread, 5, false, fine, ERROR_TTL_MS), [5])
+  assert.deepEqual(toAsk(unread, 5, false, fine, ERROR_TTL_MS, NOBODY), [5])
 })
 
 test('the timer polls a tracked placeholder in a repo whose schedule never comes round', () => {
@@ -536,9 +586,9 @@ test('the timer polls a tracked placeholder in a repo whose schedule never comes
   const sched = new Map<string, Sched>([['acme/pos-api', { at: 0, delay: Infinity, print: '', errors: 0 }]])
   const tracked = [1307, 1320].map((number) => ({ repo: 'acme/pos-api', number }))
   const lookup = (t: Tracked) => cache.get(keyFor(t.repo, t.number))
-  assert.deepEqual(duePolls(tracked, lookup, sched, 5_000), [])
-  assert.deepEqual(duePolls(tracked, lookup, sched, 130_000), [{ repo: 'acme/pos-api', numbers: [1320] }])
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), 130_000), [1320])
+  assert.deepEqual(duePolls(tracked, lookup, sched, 5_000, NOBODY), [])
+  assert.deepEqual(duePolls(tracked, lookup, sched, 130_000, NOBODY), [{ repo: 'acme/pos-api', numbers: [1320] }])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), 130_000, NOBODY), [1320])
 })
 
 test('duePolls asks the tracked repos whose turn has come, never a merged PR', () => {
@@ -551,9 +601,9 @@ test('duePolls asks the tracked repos whose turn has come, never a merged PR', (
   const refs = [{ repo: 'busy', number: 1 }, { repo: 'busy', number: 2 }, { repo: 'calm', number: 3 }, { repo: 'gone', number: 4 }]
   const lookup = (t: Tracked) => entries.get(`${t.repo}#${t.number}`)
   const sched = new Map<string, Sched>([['busy', { at: 0, delay: FAST_MS, print: '', errors: 0 }], ['calm', { at: 0, delay: SLOW_MS, print: '', errors: 0 }]])
-  assert.deepEqual(duePolls(refs, lookup, sched, 5_000), [])
-  assert.deepEqual(duePolls(refs, lookup, sched, FAST_MS), [{ repo: 'busy', numbers: [1] }])
-  assert.deepEqual(duePolls(refs, lookup, sched, SLOW_MS).map((d) => d.repo), ['busy', 'calm'])
+  assert.deepEqual(duePolls(refs, lookup, sched, 5_000, NOBODY), [])
+  assert.deepEqual(duePolls(refs, lookup, sched, FAST_MS, NOBODY), [{ repo: 'busy', numbers: [1] }])
+  assert.deepEqual(duePolls(refs, lookup, sched, SLOW_MS, NOBODY).map((d) => d.repo), ['busy', 'calm'])
   assert.deepEqual(repoEntries(entries, 'BUSY').map(([n]) => n), [1, 2])
 })
 
@@ -752,16 +802,16 @@ test('a gray ? marks a reference or chip GitHub cannot be read for, re-checked e
   const kept: Entry = { at: 0, loading: false, access: 'no-repo', item: item({ number: 7 }) }
   assert.match(plain(chip({ repo: 'a/b', number: 7 }, kept, false, style).text), /^ \? #7 Fix/)
   assert.equal(plain(chip({ repo: 'a/b', number: 7 }, denied, false, style).text), ' ? #7')
-  assert.equal(entryDelay({ ...kept, item: item({ mergeState: 'UNKNOWN' }) }), SLOW_MS)
+  assert.equal(entryDelay({ ...kept, item: item({ mergeState: 'UNKNOWN' }) }, NOBODY), SLOW_MS)
   // State 3 slows only its repo: another repo with a busy PR keeps its 10 s.
   const entries = new Map<string, Entry>([
     ['secret#1', { at: 0, loading: false, access: 'no-repo' }],
     ['ok#2', { at: 0, loading: false, item: item({ number: 2, mergeState: 'UNKNOWN' }) }],
   ])
   // After an answer each repo waits as long as its entries say: the unreadable one 5 minutes.
-  const sched = new Map<string, Sched>([['secret', nextSched(undefined, [entries.get('secret#1')], false, 0)], ['ok', nextSched(undefined, [entries.get('ok#2')], false, 0)]])
+  const sched = new Map<string, Sched>([['secret', nextSched(undefined, [entries.get('secret#1')], false, 0, NOBODY)], ['ok', nextSched(undefined, [entries.get('ok#2')], false, 0, NOBODY)]])
   const refs = [{ repo: 'secret', number: 1 }, { repo: 'ok', number: 2 }]
-  const due = (now: number) => duePolls(refs, (t) => entries.get(`${t.repo}#${t.number}`), sched, now).map((d) => d.repo).sort()
+  const due = (now: number) => duePolls(refs, (t) => entries.get(`${t.repo}#${t.number}`), sched, now, NOBODY).map((d) => d.repo).sort()
   assert.deepEqual(due(FAST_MS), ['ok'])
   assert.deepEqual(due(SLOW_MS - 1), ['ok'])
   assert.deepEqual(due(SLOW_MS), ['ok', 'secret'])
