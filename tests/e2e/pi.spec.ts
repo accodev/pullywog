@@ -6,12 +6,13 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { baseEnv, checkGh, ghSpy, pathWithoutGh, SETUP_TITLE, copied, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
-import { startModel } from './model.ts'
+import { requests, startModel } from './model.ts'
 
 const ROWS = 45, COLS = 140
 const A = 30, B = 32 // merged PRs of pullywog that stay put
 
-const model = await startModel({ PULLYWOG_E2E_REPLY: `PR #${A} fixed issue #${B}.` }, 'model-pi.log')
+const link = (n: number) => `[#${n}](https://github.com/${REPO}/pull/${n})`
+const model = await startModel({ PULLYWOG_E2E_REPLY: `PR ${link(A)} fixed issue ${link(B)}, see forum post #1.` }, 'model-pi.log')
 
 // A fresh agent folder: the fake model as the only provider, and its own tracked list.
 const agent = scratch('pi')
@@ -82,6 +83,10 @@ try {
   await sleep(500)
   term.write('\r')
   checks['dots'] = await term.wait(t => t.split('\n').some(l => l.includes(`⬤ #${A}`) && l.includes(`⬤ #${B}`) && l.includes('fixed')), 60, 'dots')
+  term.dump('reply')
+  // A bare number names no repo: no dot.
+  checks['bare #N stays text'] = term.find('see forum post #1.') !== null && term.find('⬤ #1.') === null
+  checks['model asked for references that name their repo'] = requests.some(r => r.includes('a bare #1234 stays plain text') && r.includes(`This folder's GitHub repo is ${REPO}.`))
   const at = term.find(`⬤ #${B}`)
   if (at) {
     const x = at[0] + 3, y = at[1]

@@ -67,7 +67,7 @@ function parts(item: Item, viewer: string) {
   // The title with its references as links; GitHub sends an issue URL of a PR to the PR.
   const title: Seg[] = []
   let at = 0
-  for (const f of findRefs(item.title)) {
+  for (const f of findRefs(item.title, true)) {
     if (f.start > at) title.push(seg(item.title.slice(at, f.start), undefined, { bold: true }))
     title.push(seg(item.title.slice(f.start, f.end), 'link', { bold: true, href: `https://github.com/${f.repo ?? item.repo}/issues/${f.number}` }))
     at = f.end

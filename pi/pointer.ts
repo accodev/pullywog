@@ -15,6 +15,8 @@ export type PointerActions = {
   want: (ref: Ref) => void
   track: (ref: Ref) => void
   open: (ref: Ref) => void
+  // The labels of the markdown links drawn as references, which refAt cannot read a repo from.
+  links?: ReadonlyMap<string, Ref>
 }
 
 type Target = { row: number; col: number; key: string; ref: Ref }
@@ -59,7 +61,7 @@ export function watchPointer(t: TUI, act: PointerActions): () => void {
       timer = setTimeout(() => show(target), HOVER_DELAY_MS)
       return
     }
-    if (!refAt(screenLine(target.row), target.col)) return hide()
+    if (!refAt(screenLine(target.row), target.col, act.links)) return hide()
     const { columns, rows } = t.terminal
     const width = Math.min(act.width, columns)
     const col = Math.max(0, Math.min(target.col, columns - width))
@@ -82,7 +84,7 @@ export function watchPointer(t: TUI, act: PointerActions): () => void {
     }
     if (r.kind === 'move') {
       if (onCard(r.row, r.col)) return
-      const ref = refAt(screenLine(r.row), r.col)
+      const ref = refAt(screenLine(r.row), r.col, act.links)
       const key = ref ? label(ref) : ''
       if (hover && hover.key === key && hover.row === r.row) return
       hide()
@@ -105,7 +107,7 @@ export function watchPointer(t: TUI, act: PointerActions): () => void {
     const clicked = press !== undefined && press.row === r.row && press.col === r.col
     press = undefined
     if (!clicked || onCard(r.row, r.col)) return
-    const ref = refAt(screenLine(r.row), r.col)
+    const ref = refAt(screenLine(r.row), r.col, act.links)
     if (!ref) return
     if (r.ctrl) act.open(ref)
     else act.track(ref)

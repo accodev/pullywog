@@ -6,7 +6,7 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, helpLines, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
+  BATCH, bandLines, helpLines, claimLabel, noteHandler, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
@@ -94,6 +94,8 @@ export default function pullywog(pi: ExtensionAPI) {
   let flushQueued = false
   // References in this session's replies, newest last, for /pullywog track's completions and picker.
   const seen = new Map<string, Ref>()
+  // Link labels the transcript shows as references, to the PR or issue each links to.
+  const links = new Map<string, Ref>()
   // Keys the transcript asked for before GitHub answered: the replies holding them draw again once it has.
   const asked = new Set<string>()
   // Each repo's schedule, by its lower-cased name: the band's timer and the transcript both obey it.
@@ -379,6 +381,7 @@ export default function pullywog(pi: ExtensionAPI) {
             if (entry?.access) return accessCard(entry.access, repoOf(r) ?? 'this repo')
             return entry?.item ? cardLines(entry.item, settings.cardStyle, viewer) : entry?.error ? errorCard(entry.error) : undefined
           },
+          links,
           want: (r) => want(r),
           track: (r) => void track(r),
           open: (r) => {
@@ -427,7 +430,7 @@ export default function pullywog(pi: ExtensionAPI) {
       if (repo && !cache.get(keyFor(repo, f.number))?.item) asked.add(keyFor(repo, f.number))
       want(f)
     }
-    return decorate(md, lookup)
+    return decorate(md, lookup, (f) => claimLabel(links, f))
   }, { messageTypes: ['assistant'] })
 
   function remember(text: string) {
@@ -534,6 +537,9 @@ export default function pullywog(pi: ExtensionAPI) {
       }, FAST_MS),
     ]
   })
+
+  // A bare #1234 gets no chip: ask the model to name the repo of each reference.
+  pi.on('before_agent_start', noteHandler(askRepo))
 
   pi.on('session_shutdown', async () => {
     stopPointer?.()

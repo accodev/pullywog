@@ -13,7 +13,9 @@ pullywog turns GitHub pull request and issue references in your agent's replies 
 
 ## How it works
 
-Every `#1234`, `owner/repo#1234` or GitHub link in a reply gets a dot in the state's color: green open, gray draft, purple merged, red closed. In Claude Code, so do the numbers in a table column headed `#`, `PR` or `Issue`.
+Every reference that names its repo gets a dot in the state's color: green open, gray draft, purple merged, red closed. That is `owner/repo#1234`, a GitHub pull request or issue link, or a markdown link to one such as `[#1234](https://github.com/owner/repo/pull/1234)`, which keeps its label. A bare `#1234` stays plain text, and so do the numbers in a table column, since a reply's `#1` is as often a forum post, a step or another project's PR.
+
+pullywog asks the model to write references that way: a short note in the context of each conversation, in Claude Code and in Pi, names the format and, when gh knows it, the folder's GitHub repo.
 
 Hover a reference to open its card. The card shows the state, title, author, size, checks, reviews and open threads, and Ctrl+click opens any link in it.
 

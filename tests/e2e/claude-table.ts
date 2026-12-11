@@ -34,7 +34,7 @@ export async function checkTable(term: Terminal, checks: Record<string, boolean>
   }
   checks['long table keeps its borders'] = aligned
 
-  const row = term.find(`⬤ ${HOVER_ROW}`)
+  const row = term.find(`⬤ #${HOVER_ROW}`)
   if (!row) { checks['table number opens a card with links'] = false; return }
   term.write(`\x1b[<35;${row[0] + 3};${row[1]}M`)
   await sleep(2000)
