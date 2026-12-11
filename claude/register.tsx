@@ -886,14 +886,17 @@ function groupOf(item?: Item) {
 }
 // The user merges their own PRs, so the hint is for those only. GitHub lets UNSTABLE merge too:
 // its failing checks are not required, so it gets the hint in warn. A merged PR gets none: its
-// dot already says merged.
-function mergeHint(item: Item, who: string): 'ready' | 'unstable' | undefined {
+// dot already says merged. DIRTY: the branch conflicts with its base, so it cannot merge until
+// the user resolves it.
+function mergeHint(item: Item, who: string): 'ready' | 'unstable' | 'conflicts' | undefined {
   if (item.kind !== 'pr' || !who || item.author !== who) return undefined
   if (item.state !== 'OPEN') return undefined
   if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS') return 'ready'
+  if (item.mergeState === 'DIRTY') return 'conflicts'
   return item.mergeState === 'UNSTABLE' ? 'unstable' : undefined
 }
-const HINT_COLOR = { ready: C.open, unstable: C.warn }
+const HINT_COLOR = { ready: C.open, unstable: C.warn, conflicts: C.closed }
+const HINT_MARK = { ready: ' ⇡', unstable: ' ⇡', conflicts: ' ⇞' }
 const short = (url: string) => url.replace(/^https:\/\//, '')
 
 // ---------- /pullywog ----------
@@ -971,6 +974,7 @@ function helpLines(host: 'claude' | 'pi', version: string | undefined, g: Github
     row('marks', `${p('open', '⬤')} open · ${p('draft', '⬤')} draft · ${p('merged', '⬤')} merged · ${p('closed', '⬤')} closed · ${p('dim', '○')} loading`),
     row('', `${p('dim', 'x')} failed (${p('dim', '×')} in the band) · ${p('dim', '?')} gh not set up`),
     row('', `${p('open', '⇡')} green: ready to merge · ${p('warn', '⇡')} yellow: optional checks fail`),
+    row('', `${p('closed', '⇞')} red: merge conflicts · all three on your own open PRs only`),
     row('github', githubLine(g)),
   ]
 }
@@ -1498,7 +1502,7 @@ export const register: Register = (on, options) => {
       else runs.push({ text: entry?.access ? '? ' : `${DOT} `, color: entry?.error || entry?.access ? C.dim : color(item) }, { text: `#${t.number}`, color: C.link, bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected === key })
       // After the title, so a cut title keeps it; its cells count in the chip's width.
       const hint = item && mergeHint(item, viewer)
-      if (hint) runs.push({ text: ' ⇡', color: HINT_COLOR[hint], bold: true })
+      if (hint) runs.push({ text: HINT_MARK[hint], color: HINT_COLOR[hint], bold: true })
       return runs
     }
 
