@@ -287,8 +287,10 @@ export const BATCH = 40
 // A saved list goes once no session has used it for this long.
 export const TRACKED_TTL_MS = 14 * 86_400_000
 
-// `#1234`, `owner/repo#1234` or a GitHub pull or issue URL, as the Claude Code mod finds them; a `#`
-// after a word character, `[`, `#` or `/` is a heading, an anchor or a link label.
+// `owner/repo#1234` or a GitHub pull or issue URL, as the Claude Code mod finds them; a `#` after a
+// word character, `[`, `#` or `/` is a heading, an anchor or a link label. The pattern also matches a
+// bare `#1234`, which only a PR title and /pullywog take: in a reply it is as often a forum post, a
+// step or another project's number as a PR of this folder's repo.
 const REF = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)|(?<![\w[#/])(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/g
 
 export const keyFor = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`
@@ -299,15 +301,23 @@ export const label = (r: Ref) => (r.repo ? `${r.repo}#${r.number}` : `#${r.numbe
 // at the next `(`, so a reply full of `[` or `[](` takes linear time.
 const mask = (md: string) => md.replace(/```[\s\S]*?```|`[^`\n]*`|\[[^[\]\n]*\]\([^()\n]*\)/g, (m) => ' '.repeat(m.length))
 
-export type Found = Ref & { start: number; end: number; url: boolean }
+// `label`: the text of a markdown link to a PR or issue, which the chip shows as Claude wrote it.
+export type Found = Ref & { start: number; end: number; url: boolean; label?: string }
 
-export function findRefs(md: string): Found[] {
+const LINK = /\[([^[\]\n]+)\]\(https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)(?:[/?#][^()\s]*)?\)/g
+
+// `bare`: also a `#1234` that names no repo, for a PR title or what the user typed to /pullywog.
+export function findRefs(md: string, bare = false): Found[] {
   const found: Found[] = []
+  const code = md.replace(/```[\s\S]*?```|`[^`\n]*`/g, (m) => ' '.repeat(m.length))
+  // The label as written: the masked text has blanks where it held a code span.
+  for (const m of code.matchAll(LINK)) found.push({ repo: m[2]!, number: Number(m[3]), start: m.index!, end: m.index! + m[0].length, url: true, label: md.slice(m.index! + 1, m.index! + 1 + m[1]!.length) })
   for (const m of mask(md).matchAll(REF)) {
     const url = m[1] !== undefined
+    if (!url && m[3] === undefined && !bare) continue
     found.push({ repo: url ? m[1]! : m[3] ?? null, number: Number(url ? m[2] : m[4]), start: m.index!, end: m.index! + m[0].length, url })
   }
-  return found
+  return found.sort((a, b) => a.start - b.start)
 }
 
 // The 16 palette slots, as the Claude Code mod draws them: a terminal theme recolors them.
@@ -322,7 +332,8 @@ export const DOT = '⬤'
 // answered, hollow while loading, a red x when the lookup failed. A URL reads `owner/repo#N`. The
 // reference stays text, not a link: Pi opens a link on any click, and a plain click tracks the PR.
 // One GitHub does not know, or in a folder without a repo, stays as written.
-export function decorate(md: string, lookup: (r: Ref) => Entry | undefined): string {
+// `labelFor`: the text a markdown link draws, when the caller knows better than its label.
+export function decorate(md: string, lookup: (r: Ref) => Entry | undefined, labelFor: (f: Found) => string | undefined = (f) => f.label): string {
   let out = ''
   let at = 0
   for (const f of findRefs(md)) {
@@ -331,7 +342,7 @@ export function decorate(md: string, lookup: (r: Ref) => Entry | undefined): str
     const item = entry.item
     // Gray when GitHub did not answer: a dot keeps the last state it knew, an x had none.
     const dot = entry.access ? paint('dim', '?') : item ? paint(entry.error ? 'dim' : toneOf(item), DOT) : paint('dim', entry.error ? 'x' : '○')
-    const text = f.url ? `${f.repo}#${f.number}` : md.slice(f.start, f.end)
+    const text = (f.label !== undefined ? labelFor(f) : undefined) ?? (f.url ? `${f.repo}#${f.number}` : md.slice(f.start, f.end))
     out += md.slice(at, f.start) + `${dot} ${paint('link', text)}`
     at = f.end
   }
@@ -340,11 +351,25 @@ export function decorate(md: string, lookup: (r: Ref) => Entry | undefined): str
 
 // The reference a decorated reply shows at column `col` of a screen line: the dot, a space, then the
 // reference. The dot tells a decorated reference from the same text in the editor or a code block.
-export function refAt(line: string, col: number): Ref | null {
+// `links`: the labels of markdown links decorate drew, which name no repo or none at all.
+export function refAt(line: string, col: number, links?: ReadonlyMap<string, Ref>): Ref | null {
   // One character per cell, so string offsets are columns.
   const text = plainCells(line).join('')
-  for (const m of text.matchAll(/(?:⬤|○|x|\?) ((?:([\w.-]+\/[\w.-]+))?#(\d+))\b/g)) {
-    if (col >= m.index! && col < m.index! + m[0].length) return { repo: m[2] ?? null, number: Number(m[3]) }
+  // A word around the chip means it is not one: `fix #1` is a word ending in x, and `#1` is a
+  // prefix of `#12`. Longer labels first, so `#12` wins over `#1` on the same cells.
+  const word = (ch: string | undefined) => ch !== undefined && /\w/.test(ch)
+  for (const [name, ref] of [...(links ?? [])].sort((a, b) => b[0].length - a[0].length)) {
+    for (const dot of ['⬤', '○', 'x', '?']) {
+      const chip = `${dot} ${name}`
+      for (let i = text.indexOf(chip); i >= 0; i = text.indexOf(chip, i + 1)) {
+        if (word(text[i - 1]) || (word(name[name.length - 1]) && word(text[i + chip.length]))) continue
+        if (col >= i && col < i + chip.length) return ref
+      }
+    }
+  }
+  // Only a chip that names its repo: a bare #N is never drawn as one.
+  for (const m of text.matchAll(/(?<!\w)(?:⬤|○|x|\?) ([\w.-]+\/[\w.-]+)#(\d+)\b/g)) {
+    if (col >= m.index! && col < m.index! + m[0].length) return { repo: m[1]!, number: Number(m[2]) }
   }
   return null
 }
@@ -747,7 +772,7 @@ export function linkFormats(item: Item) {
 
 // What /pullywog track and untrack take: a reference as findRefs reads it, or a bare number.
 export function parseRef(arg: string): Ref | null {
-  const f = findRefs(arg.trim())[0]
+  const f = findRefs(arg.trim(), true)[0]
   if (f) return f.number > 0 ? { repo: f.repo, number: f.number } : null
   // GitHub numbers start at 1.
   const n = /^#?0*([1-9]\d*)$/.exec(arg.trim())
@@ -761,6 +786,35 @@ export function nextCheck(sched: Map<string, Sched>, repos: string[], now: numbe
     return s && s.delay < Infinity ? [s.at + s.delay - now] : []
   })
   return due.length ? Math.max(0, Math.min(...due)) : undefined
+}
+
+// The labels of the markdown links drawn, to the reference each stands for, newest last. A label
+// keeps the first reference it drew: another link with the same label (`this PR`, or `#12` of
+// another repo) draws as `owner/repo#N`, so the pointer never reads one chip as the other's PR.
+// The newest 500 stay: a long session draws many links, and the newest are the ones on screen.
+export const LINKS_MAX = 500
+export function claimLabel(links: Map<string, Ref>, f: Found): string {
+  const label = f.label ?? `${f.repo}#${f.number}`
+  const had = links.get(label)
+  if (had && (had.repo?.toLowerCase() !== f.repo?.toLowerCase() || had.number !== f.number)) return `${f.repo}#${f.number}`
+  links.delete(label)
+  links.set(label, { repo: f.repo, number: f.number })
+  if (links.size > LINKS_MAX) links.delete(links.keys().next().value!)
+  return label
+}
+
+// Pi's before_agent_start: the note goes in as a prompt section of its own, which keeps Pi's prompt
+// and other extensions' sections (a returned systemPrompt would replace them all). gh gets 2 s to
+// name the folder's repo; the note goes without it after that.
+export function noteHandler(askRepo: () => Promise<string | null | undefined>, waitMs = 2000) {
+  return async (e: { systemPromptOptions: { sections?: Record<string, string> } }): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<null>((r) => { timer = setTimeout(() => r(null), waitMs) })
+    const repo = await Promise.race([askRepo().catch(() => null), late])
+    clearTimeout(timer)
+    e.systemPromptOptions.sections ??= {}
+    e.systemPromptOptions.sections.pullywog = modelNote(repo)
+  }
 }
 
 // ---- shared help: begin ----
@@ -794,7 +848,8 @@ function helpLines(host: 'claude' | 'pi', version: string | undefined, g: Github
   return [
     [named ? 'pullywog' : '', version ?? ''].filter(Boolean).join(' ').concat(named || version ? ' · ' : '', 'GitHub PRs in the transcript'),
     '',
-    row('references', '#1234, owner/repo#1234 or a GitHub link get a state dot'),
+    row('references', 'owner/repo#1234 or a GitHub link get a state dot'),
+    row('', 'a bare #1234 stays text: it names no repo'),
     row('', claude ? 'hover: card · ctrl+click a link in the card: open it' : 'hover: card · ctrl+click a reference: open it'),
     row('track', 'click a reference, or /pullywog track #1234 · untrack #1234'),
     ...(claude ? [] : [row('', '/pullywog track alone: pick one of this session\'s references')]),
@@ -821,7 +876,16 @@ function parseCommand(args: string): Sub {
 }
 // One line: the help would push the mistake off a short screen.
 const unknownLine = (word: string) => `unknown: ${cutTo(word, 12)} · ${USAGE}`
+// What both agents tell the model: a bare #1234 gets no chip, so a reference it means to show
+// has to name its repo. `repo`: the folder's GitHub repo, when gh named one.
+function modelNote(repo?: string | null): string {
+  return [
+    'When you mention a GitHub pull request or issue, write it as a markdown link to it, e.g. [#1234](https://github.com/owner/repo/pull/1234), or as owner/repo#1234.',
+    'pullywog shows a status chip only for references that name their repo; a bare #1234 stays plain text.',
+    ...(repo ? [`This folder's GitHub repo is ${repo}.`] : []),
+  ].join(' ')
+}
 // ---- shared help: end ----
 export type { GithubState }
-export { HELP_WIDTH, SUBS, USAGE, githubLine, helpLines, parseCommand, unknownLine }
+export { HELP_WIDTH, SUBS, USAGE, githubLine, helpLines, modelNote, parseCommand, unknownLine }
 export type { Sub }

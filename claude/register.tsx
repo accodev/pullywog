@@ -112,9 +112,25 @@ function repoEntries(repo: string): [number, Entry][] {
 // How far $.clock runs from Date.now: about 0 in a session, far in a test's mock clock. The
 // schedule, the cache's ages and the rate limit all read now(), so they share one clock.
 let clockOffset = 0
-const now = () => Date.now() + clockOffset
+// The clock's reading at the last sync, and Date.now then. Within a second of a sync now() reads
+// that instant: a query's answer then dates from the tick that sent it, not a few real milliseconds
+// later, so a delay that ends on a later tick is due on it every time and not only when the
+// milliseconds happen to fall short.
+let syncedClock = 0
+let syncedReal = -Infinity
+const now = () => {
+  const real = Date.now()
+  const d = real - syncedReal
+  // d < 0: the wall clock stepped back since the sync.
+  return d >= 0 && d < 1000 ? syncedClock : real + clockOffset
+}
 const syncClock = async ($: EngineInterface) => {
-  try { clockOffset = (await $.clock.now()) - Date.now() } catch {}
+  try {
+    const clock = await $.clock.now()
+    syncedReal = Date.now()
+    syncedClock = clock
+    clockOffset = clock - syncedReal
+  } catch {}
 }
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
@@ -146,12 +162,12 @@ function readGh<T>(stdout: string, stderr: string, code: number): { body: T } | 
   }
 }
 const BATCH = 40
-// `#1234`, `owner/repo#1234` or a GitHub pull or issue URL; a `#` after a word character, `[`, `#` or `/` is a heading, an anchor or a link label.
+// `owner/repo#1234` or a GitHub pull or issue URL; a `#` after a word character, `[`, `#` or `/` is a heading, an anchor or a link label.
+// The pattern also matches a bare `#1234`, which only a PR title and /pullywog take: in a reply it is as
+// often a forum post, a step or another project's number as a PR of this folder's repo.
 const REF = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)|(?<![\w[#/])(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/g
 // The PR or issue a GitHub URL names, for a markdown link's target.
 const GITHUB_ITEM = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)(?:[/?#].*)?$/
-// A table column of bare numbers is a list of PRs or issues when its header says so.
-const NUMBER_HEADER = /^(#|pr|prs|pull|issue|issues|number|no\.?)$/i
 const C = { open: 'ansi256(2)', merged: 'ansi256(5)', closed: 'ansi256(1)', draft: 'ansi256(8)', warn: 'ansi256(3)', link: 'ansi256(4)', dim: 'ansi256(8)', code: 'ansi256(6)' }
 const STATE_COLOR: Record<string, string> = { OPEN: C.open, DRAFT: C.draft, MERGED: C.merged, CLOSED: C.closed, COMPLETED: C.merged, NOT_PLANNED: C.draft }
 const STATE_WORD: Record<string, string> = { OPEN: 'Open', DRAFT: 'Draft', MERGED: 'Merged', CLOSED: 'Closed', COMPLETED: 'Closed', NOT_PLANNED: 'Not planned' }
@@ -434,10 +450,12 @@ const maskCode = (text: string) => text.replace(/```[\s\S]*?```|`[^`\n]*`/g, (m)
 type Piece = { text: string } | { ref: Ref }
 
 // Splits inline text into plain runs and references; code spans keep their `#123` as written.
-function pieces(text: string): Piece[] {
+// `bare`: also a `#1234` that names no repo, for a PR title or what the user typed to /pullywog.
+function pieces(text: string, bare = false): Piece[] {
   const out: Piece[] = []
   let at = 0
   for (const m of maskCode(text).matchAll(REF)) {
+    if (m[1] === undefined && m[3] === undefined && !bare) continue
     if (m.index! > at) out.push({ text: text.slice(at, m.index) })
     const isUrl = m[1] !== undefined
     const number = Number(m[2] ?? m[4])
@@ -449,7 +467,7 @@ function pieces(text: string): Piece[] {
   return out
 }
 
-const refsIn = (text: string) => pieces(text).flatMap((p) => ('ref' in p ? [p.ref] : []))
+const refsIn = (text: string, bare = false) => pieces(text, bare).flatMap((p) => ('ref' in p ? [p.ref] : []))
 
 // ---------- Blocks ----------
 
@@ -459,18 +477,11 @@ type Block =
   | { kind: 'list'; items: { indent: number; marker: string; text: string }[] }
   | { kind: 'heading'; level: number; text: string }
   // `source`: the table as Claude wrote it, for Claude Code to draw when it holds no reference.
-  | { kind: 'table'; header: string[]; rows: string[][]; numbered: boolean[]; source: string }
+  | { kind: 'table'; header: string[]; rows: string[][]; source: string }
 
 const isTableRow = (line: string) => /^\s*\|.*\|\s*$/.test(line)
 const isRule = (line: string) => /^\s*\|[\s:|-]+\|\s*$/.test(line)
 const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-
-// A `#` column counting 1, 2, 3 (or 7, 8, 9) numbers the rows; a list of PRs does not count up from so low.
-function isRowIndex(values: string[]) {
-  const numbers = values.map((v) => (/^\d{1,7}$/.test(v.trim()) ? Number(v) : NaN))
-  if (numbers.some(Number.isNaN) || numbers[0]! > 20) return false
-  return numbers.every((n, i) => i === 0 || n === numbers[i - 1]! + 1)
-}
 
 function cells(line: string) {
   const out: string[] = []
@@ -504,7 +515,7 @@ function blocks(text: string): Block[] {
       const start = i
       i += 2
       while (i < lines.length && isTableRow(lines[i]!)) rows.push(cells(lines[i++]!))
-      out.push({ kind: 'table', header, rows, numbered: header.map((h, c) => NUMBER_HEADER.test(h) && !isRowIndex(rows.map((r) => r[c] ?? ''))), source: lines.slice(start, i).join('\n') })
+      out.push({ kind: 'table', header, rows, source: lines.slice(start, i).join('\n') })
       continue
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(line)
@@ -538,7 +549,7 @@ const blockText = (b: Block): string =>
 function blockRefs(b: Block): Ref[] {
   if (b.kind === 'markdown') return []
   if (b.kind !== 'table') return refsIn(blockText(b))
-  return b.rows.flatMap((row) => row.flatMap((cell, c) => (b.numbered[c] && /^\d{1,7}$/.test(cell) ? [{ repo: null, number: Number(cell), label: cell }] : refsIn(cell))))
+  return b.rows.flatMap((row) => row.flatMap((cell) => refsIn(cell)))
 }
 
 // ---------- Loading from GitHub ----------
@@ -904,7 +915,7 @@ function remember(id: string, refs: Ref[]) {
 
 // What /pullywog track and untrack take: a reference as the transcript reads it, or a bare number.
 function parseRef(arg: string): Ref | null {
-  const r = refsIn(arg.trim())[0]
+  const r = refsIn(arg.trim(), true)[0]
   if (r) return r.number > 0 ? r : null
   // GitHub numbers start at 1.
   const n = /^#?0*([1-9]\d*)$/.exec(arg.trim())
@@ -948,7 +959,8 @@ function helpLines(host: 'claude' | 'pi', version: string | undefined, g: Github
   return [
     [named ? 'pullywog' : '', version ?? ''].filter(Boolean).join(' ').concat(named || version ? ' · ' : '', 'GitHub PRs in the transcript'),
     '',
-    row('references', '#1234, owner/repo#1234 or a GitHub link get a state dot'),
+    row('references', 'owner/repo#1234 or a GitHub link get a state dot'),
+    row('', 'a bare #1234 stays text: it names no repo'),
     row('', claude ? 'hover: card · ctrl+click a link in the card: open it' : 'hover: card · ctrl+click a reference: open it'),
     row('track', 'click a reference, or /pullywog track #1234 · untrack #1234'),
     ...(claude ? [] : [row('', '/pullywog track alone: pick one of this session\'s references')]),
@@ -975,6 +987,15 @@ function parseCommand(args: string): Sub {
 }
 // One line: the help would push the mistake off a short screen.
 const unknownLine = (word: string) => `unknown: ${cutTo(word, 12)} · ${USAGE}`
+// What both agents tell the model: a bare #1234 gets no chip, so a reference it means to show
+// has to name its repo. `repo`: the folder's GitHub repo, when gh named one.
+function modelNote(repo?: string | null): string {
+  return [
+    'When you mention a GitHub pull request or issue, write it as a markdown link to it, e.g. [#1234](https://github.com/owner/repo/pull/1234), or as owner/repo#1234.',
+    'pullywog shows a status chip only for references that name their repo; a bare #1234 stays plain text.',
+    ...(repo ? [`This folder's GitHub repo is ${repo}.`] : []),
+  ].join(' ')
+}
 // ---- shared help: end ----
 
 async function pluginVersion($: EngineInterface): Promise<string | undefined> {
@@ -1046,6 +1067,20 @@ export const register: Register = (on, options) => {
     try { await $.command.register({ name: 'pullywog', description: 'pullywog: help, track a PR or issue in the band, or untrack it', argumentHint: 'help | track [#1234] | untrack #1234' }) } catch {}
     return next(e)
   })
+  // A bare #1234 gets no chip: ask the model to name the repo of each reference.
+  on('prompt.context', async ($, e, next) => {
+    // The hook holds the first request: gh gets 2 s to name the repo, then the note goes without it.
+    // gh starts first, so it runs while the hooks below answer.
+    const asking = cwdRepoNow($).catch(() => null)
+    const out = await next(e)
+    const stop = new AbortController()
+    let repo: string | null = null
+    try {
+      repo = await Promise.race([asking, $.clock.sleep(2000, { signal: stop.signal }).then(() => null, () => null)])
+    } catch {}
+    stop.abort()
+    return { ...out, blocks: [...out.blocks.filter((b) => b.name !== 'pullywog'), { name: 'pullywog', text: modelNote(repo) }] }
+  }).catch(($, e, next) => next(e))
   // A command that throws would print the engine's error: say what failed as the command's output.
   const answer = async (text: () => Promise<string>) => {
     try {
@@ -1067,8 +1102,7 @@ export const register: Register = (on, options) => {
     const parsed = blocks(e.props.text)
     const refs = parsed.flatMap(blockRefs)
     if (!refs.length) return next(e)
-    // Bare numbers in a table column are no reference Pi would list: only written references count.
-    remember(e.requestId, parsed.flatMap((b) => (b.kind === 'markdown' ? [] : refsIn(blockText(b)))))
+    remember(e.requestId, refs)
     for (const r of refs) want($, r)
 
     const { Box, Text, Markdown, Link } = $.ui.resolve(e)
@@ -1091,7 +1125,7 @@ export const register: Register = (on, options) => {
     const linked = (text: string, href: string | undefined, c?: string): Seg => (href ? { text, color: c, href } : { text, color: c })
     // The title with its `#123`, `owner/repo#123` and GitHub URLs as links; GitHub sends an issue URL of a PR to the PR.
     const titleSegs = (item: Item): Seg[] =>
-      pieces(item.title).map((p) =>
+      pieces(item.title, true).map((p) =>
         'ref' in p
           ? { text: p.ref.label, color: C.link, bold: true, href: `https://github.com/${p.ref.repo ?? item.repo}/issues/${p.ref.number}` }
           : { text: p.text, bold: true })
@@ -1349,12 +1383,7 @@ export const register: Register = (on, options) => {
     const table = (b: Extract<Block, { kind: 'table' }>) => {
       const count = b.header.length
       const head = b.header.map((h) => atoms(h, { bold: true }))
-      const body = b.rows.map((r) => b.header.map((_, c) => {
-        const text = r[c] ?? ''
-        if (!b.numbered[c] || !/^\d{1,7}$/.test(text)) return atoms(text)
-        const ref = { repo: null, number: Number(text), label: text }
-        return [element(reference(ref), refWidth(ref))]
-      }))
+      const body = b.rows.map((r) => b.header.map((_, c) => atoms(r[c] ?? '')))
       const measure = (list: Atom[]) => list.reduce((n, a) => n + a.w, 0) - (list.length && list[list.length - 1]!.text?.endsWith(' ') ? 1 : 0)
       const widths = b.header.map((_, c) => Math.max(1, measure(head[c]!), ...body.map((r) => measure(r[c]!))))
       // `│ a │ b │`: three cells around each column plus the last bar.

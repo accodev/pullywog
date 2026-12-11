@@ -4,7 +4,7 @@ import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  HELP_WIDTH, USAGE, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
+  HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -20,16 +20,47 @@ const item = (over: Partial<Item> = {}): Item => ({
 })
 const entry = (i: Item): Entry => ({ item: i, at: Date.now(), loading: false })
 
-test('finds #N, owner/repo#N and GitHub URLs, and skips code, links and headings', () => {
-  const md = 'See #12 and acme/shop#58, https://github.com/acme/pos-api/pull/1319, `#7`, [#8](https://x.y/8), a#9 and ##10'
-  assert.deepEqual(findRefs(md).map((f) => [f.repo, f.number, f.url]), [[null, 12, false], ['acme/shop', 58, false], ['acme/pos-api', 1319, true]])
+test('finds owner/repo#N, GitHub URLs and links to them, and skips bare #N, code, other links and headings', () => {
+  const md = 'See #12 and acme/shop#58, https://github.com/acme/pos-api/pull/1319, [#1465](https://github.com/acme/pos-api/pull/1465), `#7`, [#8](https://x.y/8), a#9 and ##10'
+  assert.deepEqual(findRefs(md).map((f) => [f.repo, f.number, f.url, f.label]), [['acme/shop', 58, false, undefined], ['acme/pos-api', 1319, true, undefined], ['acme/pos-api', 1465, true, '#1465']])
+  // A PR title and /pullywog still read the bare number.
+  assert.deepEqual(findRefs(md, true).map((f) => f.number), [12, 58, 1319, 1465])
+})
+
+// A bare number in a reply is as often a forum post, a step or another project's PR as one of this repo.
+test('a bare #N names no repo: no reference, no dot', () => {
+  for (const md of ['forum post #1 is pinned', 'step #12', 'Qonto invoice dialog (#2520)', 'closure #1 and #1465']) {
+    assert.deepEqual(findRefs(md), [])
+    let asked = 0
+    assert.equal(decorate(md, () => (asked++, entry(item()))), md)
+    assert.equal(asked, 0)
+  }
+})
+
+test('findRefs never finds a bare #N between plain words', () => {
+  const words = fc.array(fc.stringMatching(/^[a-zA-Z0-9,.!?()]{1,8}$/), { maxLength: 6 }).map((w) => w.join(' '))
+  fc.assert(fc.property(fc.integer({ min: 0, max: 9_999_999 }), words, words, (number, before, after) => {
+    assert.deepEqual(findRefs(`${before} #${number} ${after}`).filter((f) => f.repo === null), [])
+    assert.ok(!decorate(`${before} #${number} ${after}`, () => entry(item())).includes(DOT))
+  }))
+})
+
+test('findRefs reads a markdown link to a PR or issue, with its label as written', () => {
+  const name = fc.stringMatching(/^[a-z0-9][a-z0-9.-]{0,11}$/)
+  const text = fc.stringMatching(/^[^[\]\n`]{1,20}$/)
+  fc.assert(fc.property(name, name, fc.integer({ min: 1, max: 999_999 }), fc.constantFrom('pull', 'issues'), text, (owner, repo, number, kind, label) => {
+    const md = `see [${label}](https://github.com/${owner}/${repo}/${kind}/${number}) now`
+    const found = findRefs(md)
+    assert.deepEqual(found.map((f) => [f.repo, f.number, f.label]), [[`${owner}/${repo}`, number, label]])
+    assert.equal(md.slice(found[0]!.start, found[0]!.end), `[${label}](https://github.com/${owner}/${repo}/${kind}/${number})`)
+  }))
 })
 
 // Replies are free text from a model: random input must neither throw nor shift a reference's offsets.
 test('findRefs on random text: every match spans its own reference', () => {
   fc.assert(fc.property(fc.string({ unit: 'binary', maxLength: 300 }), (md) => {
     // Leading zeros stay in the text: #007 is number 7.
-    for (const f of findRefs(md)) assert.match(md.slice(f.start, f.end), new RegExp(`${f.url ? '/' : '#'}0*${f.number}$`))
+    for (const f of findRefs(md)) assert.match(md.slice(f.start, f.end), new RegExp(`${f.url ? '/' : '#'}0*${f.number}${f.label ? '\\S*\\)' : ''}$`))
   }))
 })
 
@@ -44,7 +75,7 @@ test('findRefs finds owner/repo#N anywhere between plain words', () => {
 
 test('findRefs takes linear time on a reply full of [ or [](', () => {
   for (const unit of ['[', '[](', '[a](b']) {
-    const md = unit.repeat(50_000) + ' #12'
+    const md = unit.repeat(50_000) + ' acme/shop#12'
     const t = performance.now()
     assert.deepEqual(findRefs(md).map((f) => f.number), [12])
     assert.ok(performance.now() - t < 500, `${unit} took ${performance.now() - t} ms`)
@@ -52,7 +83,7 @@ test('findRefs takes linear time on a reply full of [ or [](', () => {
 })
 
 test('findRefs skips references inside a link, also next to a stray [', () => {
-  assert.deepEqual(findRefs('[#1](u) [a [#2](u) #3').map((f) => f.number), [3])
+  assert.deepEqual(findRefs('[#1](u) [a [#2](u) a/b#3').map((f) => f.number), [3])
 })
 
 test('decorate leaves text alone when no reference is known', () => {
@@ -62,22 +93,58 @@ test('decorate leaves text alone when no reference is known', () => {
 test('decorates references with a dot: the state once loaded, hollow while loading, x on error', () => {
   const lookup = (r: { number: number }): Entry | undefined =>
     r.number === 1319 ? entry(item()) : r.number === 5 ? { at: 0, loading: true } : r.number === 6 ? { at: 0, loading: false, error: 'no' } : r.number === 7 ? { at: 0, loading: false, missing: true } : undefined
-  const md = 'Merge #1319 after #5, #6, #7 and #8, see https://github.com/acme/pos-api/pull/1319.'
+  const md = 'Merge [#1319](https://github.com/acme/pos-api/pull/1319) after a/b#5, a/b#6, a/b#7 and a/b#8, see https://github.com/acme/pos-api/pull/1319.'
   const out = decorate(md, lookup)
-  assert.equal(plain(out), 'Merge ⬤ #1319 after ○ #5, x #6, #7 and #8, see ⬤ acme/pos-api#1319.')
+  assert.equal(plain(out), 'Merge ⬤ #1319 after ○ a/b#5, x a/b#6, a/b#7 and a/b#8, see ⬤ acme/pos-api#1319.')
   assert.match(out, /\x1b\[32m⬤\x1b\[39m/)
 })
 
 test('finds the decorated reference under the pointer, and nothing in plain text', () => {
-  const line = decorate('Merge #1319 or acme/shop#58 next', () => entry(item()))
+  const line = decorate('Merge [#1319](https://github.com/acme/pos-api/pull/1319) or acme/shop#58 next', () => entry(item()))
   const plainLine = plain(line)
-  assert.deepEqual(refAt(line, plainLine.indexOf('#1319') + 2), { repo: null, number: 1319 })
-  assert.deepEqual(refAt(line, plainLine.indexOf('⬤')), { repo: null, number: 1319 })
+  // A link's label names no repo: the labels decorate drew say which PR it is.
+  const links = new Map(findRefs('[#1319](https://github.com/acme/pos-api/pull/1319)').map((f) => [f.label!, { repo: f.repo, number: f.number }]))
+  assert.deepEqual(refAt(line, plainLine.indexOf('#1319') + 2, links), { repo: 'acme/pos-api', number: 1319 })
+  assert.deepEqual(refAt(line, plainLine.indexOf('⬤'), links), { repo: 'acme/pos-api', number: 1319 })
   assert.deepEqual(refAt(line, plainLine.indexOf('shop')), { repo: 'acme/shop', number: 58 })
   assert.equal(refAt(line, plainLine.indexOf('next')), null)
   assert.equal(refAt('the editor holds #1319', 19), null)
   // An OSC 8 link and a wide character keep the columns where the terminal draws them.
   assert.deepEqual(plainCells('\x1b]8;;https://x\x1b\\ab\x1b]8;;\x1b\\界c'), ['a', 'b', '界', ' ', 'c'])
+})
+
+test('refAt reads no chip in a word ending in x or ?, nor a bare #N', () => {
+  assert.equal(refAt('we fix #1 today', 5), null)
+  assert.equal(refAt('why? #1', 4), null)
+  assert.equal(refAt('⬤ #1', 2), null)
+  assert.deepEqual(refAt('see x a/b#1', 6), { repo: 'a/b', number: 1 })
+  assert.equal(refAt('fix a/b#1', 2), null)
+})
+
+test('refAt does not read a link label as the prefix of a longer one', () => {
+  const links = new Map([['#1', { repo: 'a/b', number: 1 }], ['#12', { repo: 'c/d', number: 12 }]])
+  assert.deepEqual(refAt('see ⬤ #12 now', 7, links), { repo: 'c/d', number: 12 })
+  assert.equal(refAt('see ⬤ #12 now', 7, new Map([['#1', { repo: 'a/b', number: 1 }]])), null)
+  assert.deepEqual(refAt('see ⬤ #1.', 6, links), { repo: 'a/b', number: 1 })
+})
+
+test('a label shared by two references draws the second as owner/repo#N, and the map stays bounded', () => {
+  const links = new Map()
+  const link = (label: string, repo: string, number: number) => findRefs(`[${label}](https://github.com/${repo}/pull/${number})`)[0]!
+  assert.equal(claimLabel(links, link('this PR', 'a/b', 1)), 'this PR')
+  assert.equal(claimLabel(links, link('this PR', 'a/b', 2)), 'a/b#2')
+  assert.equal(claimLabel(links, link('#12', 'a/b', 12)), '#12')
+  assert.equal(claimLabel(links, link('#12', 'c/d', 12)), 'c/d#12')
+  assert.equal(claimLabel(links, link('this PR', 'a/b', 1)), 'this PR')
+  assert.deepEqual(links.get('this PR'), { repo: 'a/b', number: 1 })
+  const md = '[this PR](https://github.com/a/b/pull/1) and [this PR](https://github.com/a/b/pull/2)'
+  assert.equal(plain(decorate(md, () => entry(item()), (f) => claimLabel(links, f))), '⬤ this PR and ⬤ a/b#2')
+  for (let i = 0; i < LINKS_MAX + 10; i++) claimLabel(links, link(`#${i + 100}`, 'e/f', i + 100))
+  assert.equal(links.size, LINKS_MAX)
+})
+
+test('a link label keeps its code span', () => {
+  assert.equal(findRefs('see [`#77`](https://github.com/a/b/pull/77)')[0]!.label, '`#77`')
 })
 
 test('reads SGR mouse reports: moves, drags, left clicks, Ctrl+click', () => {
@@ -600,9 +667,9 @@ test('a null alias is missing only on a NOT_FOUND for that alias; any other null
 test('draws a gray dot for a stale answer and a gray x for none when GitHub does not answer', () => {
   const open = item({ number: 7, state: 'OPEN' })
   const at = Date.now()
-  assert.ok(decorate('#7', () => ({ item: open, at, loading: false })).includes(paint('open', DOT)))
-  assert.ok(decorate('#7', () => ({ item: open, error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', DOT)))
-  assert.ok(decorate('#7', () => ({ error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', 'x')))
+  assert.ok(decorate('a/b#7', () => ({ item: open, at, loading: false })).includes(paint('open', DOT)))
+  assert.ok(decorate('a/b#7', () => ({ item: open, error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', DOT)))
+  assert.ok(decorate('a/b#7', () => ({ error: 'GitHub sent no data (gh: HTTP 502)', at, loading: false })).includes(paint('dim', 'x')))
 })
 
 test('classifyAccess reads gh missing, signed out and an unreadable repo from what gh and GitHub say', () => {
@@ -641,9 +708,9 @@ test('the setup card says what to do, the same words in both agents', () => {
 
 test('a gray ? marks a reference or chip GitHub cannot be read for, re-checked every 5 minutes', () => {
   const denied: Entry = { at: 0, loading: false, access: 'no-gh' }
-  assert.equal(decorate('See #7.', () => denied), `See ${paint('dim', '?')} ${paint('link', '#7')}.`)
+  assert.equal(decorate('See a/b#7.', () => denied), `See ${paint('dim', '?')} ${paint('link', 'a/b#7')}.`)
   // The pointer finds it by its mark, so the setup card opens on hover.
-  assert.deepEqual(refAt('See ? #7.', 6), { repo: null, number: 7 })
+  assert.deepEqual(refAt('See ? a/b#7.', 6), { repo: 'a/b', number: 7 })
   const kept: Entry = { at: 0, loading: false, access: 'no-repo', item: item({ number: 7 }) }
   assert.match(plain(chip({ repo: 'a/b', number: 7 }, kept, false, style).text), /^ \? #7 Fix/)
   assert.equal(plain(chip({ repo: 'a/b', number: 7 }, denied, false, style).text), ' ? #7')
@@ -761,6 +828,29 @@ test('/pullywog: each host\'s keys, colored marks, and every line within 80 colu
   // The failed mark as the transcript draws it, and the band's beside it.
   assert.ok(claude.includes('            x failed (× in the band) · ? gh not set up'))
   assert.deepEqual(helpLines('pi', undefined, { signedIn: false, repos: 0 }, false), pi.map(plain))
+})
+
+test('the note to the model asks for references that name their repo, and names the folder\'s repo when known', () => {
+  assert.match(modelNote(null), /markdown link .*owner\/repo#1234.*a bare #1234 stays plain text\.$/)
+  assert.ok(!modelNote(undefined).includes("This folder's"))
+  assert.ok(modelNote('acme/shop').endsWith("This folder's GitHub repo is acme/shop."))
+})
+
+test('/pullywog track still takes a bare number for the folder\'s repo', () => {
+  assert.deepEqual(parseRef('#1234'), { repo: null, number: 1234 })
+  assert.deepEqual(parseRef('1234'), { repo: null, number: 1234 })
+  assert.deepEqual(parseRef('acme/shop#58'), { repo: 'acme/shop', number: 58 })
+})
+
+test('before_agent_start adds the note as its own section and keeps the others', async () => {
+  const e = { systemPromptOptions: { sections: { other: 'kept' } as Record<string, string> } }
+  assert.equal(await noteHandler(async () => 'acme/shop')(e), undefined)
+  assert.deepEqual(e.systemPromptOptions.sections, { other: 'kept', pullywog: modelNote('acme/shop') })
+  assert.match('pullywog', /^[a-z][a-z0-9_-]*$/)
+  // gh never answers: the note goes without the repo once the wait is over.
+  const slow = { systemPromptOptions: {} as { sections?: Record<string, string> } }
+  await noteHandler(() => new Promise(() => {}), 20)(slow)
+  assert.equal(slow.systemPromptOptions.sections?.pullywog, modelNote(null))
 })
 
 // claude/register.tsx cannot import pi/prs.ts: its copy of the help must not drift.

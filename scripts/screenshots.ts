@@ -130,12 +130,13 @@ const style: Style = {
   bold,
 }
 const head = [`${bold('❯')} what is left before the release?`, '', `${dim('●')} Three PRs are open against main:`, '']
+// Links, as the note asks the model to write them: a bare #58 would stay text.
 const reply = [
-  decorate('  - #58 rounds the till total; one check fails and your review is asked for.', lookup),
-  decorate('  - #61 adds the receipt footer; its checks pass and it is ready to merge.', lookup),
-  decorate('  - #64 bumps the payment SDK; an optional check fails, but it can merge.', lookup),
+  decorate('  - [#58](https://github.com/acme/shop/pull/58) rounds the till total; one check fails and your review is asked for.', lookup),
+  decorate('  - [#61](https://github.com/acme/shop/pull/61) adds the receipt footer; its checks pass and it is ready to merge.', lookup),
+  decorate('  - [#64](https://github.com/acme/shop/pull/64) bumps the payment SDK; an optional check fails, but it can merge.', lookup),
   '',
-  decorate('  #52 already went in, and #49 was closed in favour of #58.', lookup),
+  decorate('  [#52](https://github.com/acme/shop/pull/52) already went in, and [#49](https://github.com/acme/shop/pull/49) was closed in favour of [#58](https://github.com/acme/shop/pull/58).', lookup),
   '',
 ]
 

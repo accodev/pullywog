@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { baseEnv, checkGh, ghSpy, pathWithoutGh, SETUP_TITLE, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
-import { startModel } from './model.ts'
+import { requests, startModel } from './model.ts'
 import { A, B, C, checkBand } from './claude-band.ts'
 import { checkTable, LIST } from './claude-table.ts'
 
@@ -15,12 +15,12 @@ const ROWS = 50, COLS = 170
 const KEY = 'sk-ant-e2e-fake-key-0000000000000000'
 
 const reply = [...Array.from({ length: 9 }, (_, i) => `Line ${i + 1}.`),
-  `**PR #${A} fixed** the issue #${B}.`,
-  `Merged in [#${C}](https://github.com/${REPO}/pull/${C}).`,
+  `**PR [#${A}](https://github.com/${REPO}/pull/${A}) fixed** the issue [#${B}](https://github.com/${REPO}/pull/${B}).`,
+  `Merged in [#${C}](https://github.com/${REPO}/pull/${C}) after forum post #1.`,
   '| # | Title |\n|---|---|\n| 31 | docs: install command |\n| 29 | feat: versions (#28) |',
 ].join('\n\n')
 const table = '| # | State | Author | Title |\n|---|---|---|---|\n' + [...LIST].reverse().map(n =>
-  `| ${n} | merged | accodev | a pull request with a long title that wraps in a narrow column, number ${n} |`).join('\n')
+  `| [#${n}](https://github.com/${REPO}/pull/${n}) | merged | accodev | a pull request with a long title that wraps in a narrow column, number ${n} |`).join('\n')
 const model = await startModel({ PULLYWOG_E2E_REPLY: reply, PULLYWOG_E2E_LIST: table }, 'model-claude.log')
 
 // A fresh config folder: no onboarding, the folder trusted, the fake key accepted, no keybindings.
@@ -88,6 +88,9 @@ try {
   const prCol = line.indexOf('PR')
   checks['bold around a reference'] = !line.includes('**') && prCol >= 0 && term.cell(prCol, pos[1] - 1).bold
   checks['markdown link gets a dot'] = term.find(`Merged in ⬤ #${C}`) !== null
+  // A bare number names no repo: no dot, in text or in a `#` column.
+  checks['bare #N stays text'] = term.find('after forum post #1.') !== null && term.find('⬤ #1.') === null && term.find('⬤ 31') === null
+  checks['model asked for references that name their repo'] = requests.some(r => r.includes('a bare #1234 stays plain text') && r.includes(`This folder's GitHub repo is ${REPO}.`))
 
   const x = pos[0] + 3, y = pos[1] // on the number, past the dot
   term.write(`\x1b[<35;${x};${y}M`) // SGR mouse: the pointer moves onto the number

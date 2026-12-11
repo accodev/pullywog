@@ -20,6 +20,9 @@ function json(res: ServerResponse, code: number, body: unknown): void {
   res.end(data)
 }
 
+// Each request body as sent, so a spec can check what the agent told the model.
+export const requests: string[] = []
+
 // Serves POST /v1/messages on 127.0.0.1. `replies` maps a word in the last user message to the reply
 // text; any other request (a title, a summary) gets "ok". Resolves to the base URL.
 export function startModel(replies: Record<string, string>, logName: string): Promise<string> {
@@ -37,6 +40,7 @@ export function startModel(replies: Record<string, string>, logName: string): Pr
     }
     const raw = Buffer.concat(chunks).toString('utf8')
     const body: Request = raw ? JSON.parse(raw) : {}
+    requests.push(raw)
     log.push(`POST ${path} stream=${body.stream}\n`); flush()
     if (path.endsWith('/count_tokens')) return json(res, 200, { input_tokens: 12 })
     if (!path.endsWith('/messages')) return json(res, 404, { type: 'error', error: { type: 'not_found_error', message: path } })

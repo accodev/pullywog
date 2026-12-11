@@ -35,7 +35,7 @@ const bandRows = async (ui: { find: (q: { key: string }) => Promise<{ children: 
 
 const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
 
-test('draws references in text and in a numbers column with a dot, a link and the mockup card', async ($, on) => {
+test('draws references in text and in a table with a dot, a link and the mockup card', async ($, on) => {
   const clock = mock.clock(on)
   const runs: string[][] = []
   on('process.run', ($, e) => {
@@ -44,17 +44,18 @@ test('draws references in text and in a numbers column with a dot, a link and th
     return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1250: ISSUE, n1307: MERGED } } }))
   })
 
-  const text = 'Only #1319 is **blocked** (#1250).\n\n| # | State | Title |\n|---|---|---|\n| 1307 | merged | feat: export (#1250) |\n\n```\n#42 stays\n```'
+  const text = 'Only [#1319](https://github.com/acme/pos-api/pull/1319) is **blocked** (acme/pos-api#1250).\n\n| # | State | Title |\n|---|---|---|\n| [1307](https://github.com/acme/pos-api/pull/1307) | merged | feat: export (acme/pos-api#1250) |\n\n```\nacme/pos-api#42 stays\n```'
   const ui = await $.ui.mount(message(text))
   await clock.settle()
   await clock.settle()
 
   // The token is read for the direct path; with no http mock the query falls back to gh.
-  expect(runs.map((r) => r.slice(0, 3))).toEqual([['gh', 'repo', 'view'], ['gh', 'auth', 'token'], ['gh', 'api', 'graphql']])
+  // Each reference names its repo: no need to ask gh for the folder's.
+  expect(runs.map((r) => r.slice(0, 3))).toEqual([['gh', 'auth', 'token'], ['gh', 'api', 'graphql']])
   expect(await ui.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toBeDefined()
   expect(await ui.find({ type: 'Markdown', text: '[1307](https://github.com/acme/pos-api/pull/1307)' })).toBeDefined()
-  expect(await ui.findAll({ type: 'Markdown', text: '[#1250](https://github.com/acme/pos-api/issues/1250)' })).toHaveLength(2)
-  expect(await ui.find({ type: 'Markdown', text: '```\n#42 stays\n```' })).toBeDefined()
+  expect(await ui.findAll({ type: 'Markdown', text: '[acme/pos-api#1250](https://github.com/acme/pos-api/issues/1250)' })).toHaveLength(2)
+  expect(await ui.find({ type: 'Markdown', text: '```\nacme/pos-api#42 stays\n```' })).toBeDefined()
 
   // The card, drawn hidden until hovered.
   expect(await ui.find({ type: 'Text', text: ' Open ' })).toBeDefined()
@@ -85,7 +86,7 @@ test('shows a GitHub error page as a short failure, never as the JSON parse erro
   const clock = mock.clock(on)
   const page = '<html>\r\n<head><title>502 Bad Gateway</title></head></html>'
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : { value: { exitCode: 1, stdout: page, stderr: 'gh: HTTP 502\n', isStdoutTruncated: false, isStderrTruncated: false } }))
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const texts = (await ui.findAll({ type: 'Text' })).map((t) => String(t.text))
@@ -100,7 +101,7 @@ test('wraps a card row whose word fills the row exactly', async ($, on) => {
   // 62 letters fill a card row; the space after them once looped forever and crashed the hooks worker.
   const title = `${'a'.repeat(62)} b ${'c'.repeat(70)}`
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: { ...PR, title } } } }))))
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: 'a'.repeat(62) })).toBeDefined()
@@ -111,7 +112,7 @@ test('wraps a card row whose word fills the row exactly', async ($, on) => {
 test('keeps bold, italic and code around a reference inside them', async ($, on) => {
   const clock = mock.clock(on)
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR } } }))))
-  const text = '- **`AGENTS.md`**: the section\n- **PR #1319, now 3 files:** market_it_work, `validate/stage.md` and *also #1319 here*'
+  const text = '- **`AGENTS.md`**: the section\n- **PR [#1319](https://github.com/acme/pos-api/pull/1319), now 3 files:** market_it_work, `validate/stage.md` and *also [#1319](https://github.com/acme/pos-api/pull/1319) here*'
   const ui = await $.ui.mount(message(text))
   await clock.settle()
   await clock.settle()
@@ -132,8 +133,8 @@ test('keeps bold, italic and code around a reference inside them', async ($, on)
 test('draws a table with references inside Claude Code borders, wrapping long cells', async ($, on) => {
   const clock = mock.clock(on)
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1250: ISSUE } } }))))
-  const long = 'a title long enough to wrap over several lines in a narrow terminal for sure (#1250)'
-  const ui = await $.ui.mount({ ...message(`| # | Title |\n|---|---|\n| 1319 | ${long} |`), viewport: { columns: 40, rows: 40 } })
+  const long = 'a title long enough to wrap over several lines in a narrow terminal for sure (acme/pos-api#1250)'
+  const ui = await $.ui.mount({ ...message(`| # | Title |\n|---|---|\n| [#1319](https://github.com/acme/pos-api/pull/1319) | ${long} |`), viewport: { columns: 40, rows: 40 } })
   await clock.settle()
   await clock.settle()
   const texts = (await ui.findAll({ type: 'Text' })).map((t) => String(t.text))
@@ -143,14 +144,14 @@ test('draws a table with references inside Claude Code borders, wrapping long ce
   expect(texts.find((t) => t.startsWith('┌'))!.length).toBeLessThanOrEqual(38) // 40 columns less the reply's indent
   // The title wraps: one left bar per drawn line, the header line and at least three title lines.
   expect(texts.filter((t) => t === '│ ').length).toBeGreaterThanOrEqual(4)
-  expect(await ui.find({ type: 'Markdown', text: '[#1250](https://github.com/acme/pos-api/issues/1250)' })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: '[acme/pos-api#1250](https://github.com/acme/pos-api/issues/1250)' })).toBeDefined()
   expect(texts.some((t) => t.includes('ctrl+click'))).toBe(false) // the card has no hint row
 })
 
 test('treats a markdown link to a PR or issue as a reference, in text and in a table', async ($, on) => {
   const clock = mock.clock(on)
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1250: ISSUE } } }))))
-  const text = 'See [PR 1319](https://github.com/acme/pos-api/pull/1319).\n\n| Issue | PR | Notes |\n|---|---|---|\n| #1250 a till | [#1319](https://github.com/acme/pos-api/pull/1319) | [docs](https://example.com/x) |'
+  const text = 'See [PR 1319](https://github.com/acme/pos-api/pull/1319).\n\n| Issue | PR | Notes |\n|---|---|---|\n| acme/pos-api#1250 a till | [#1319](https://github.com/acme/pos-api/pull/1319) | [docs](https://example.com/x) |'
   const ui = await $.ui.mount(message(text))
   await clock.settle()
   await clock.settle()
@@ -159,21 +160,21 @@ test('treats a markdown link to a PR or issue as a reference, in text and in a t
   expect(String(textLink?.props.key)).toMatch(/-link-/) // a reference's link, with its click handler
   expect(await ui.findAll({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toHaveLength(1)
   const dots = (await ui.findAll({ type: 'Text', text: '⬤ ' })).length
-  expect(dots).toBe(3) // PR 1319 in the text, #1250 and #1319 in the table
+  expect(dots).toBe(3) // PR 1319 in the text, acme/pos-api#1250 and #1319 in the table
   // Any other link stays a plain link.
   expect(await ui.find({ type: 'Markdown', text: '[docs](https://example.com/x)' })).toBeDefined()
 })
 
-test('leaves row numbers and numbers GitHub does not know as plain text', async ($, on) => {
+test('leaves a numbered column and numbers GitHub does not know as plain text', async ($, on) => {
   const clock = mock.clock(on)
   // GitHub answers null and a NOT_FOUND for #999: no such PR or issue.
   const notFound = { type: 'NOT_FOUND', path: ['repository', 'n999'], message: 'Could not resolve to an issue or pull request with the number of 999.' }
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n999: null } }, errors: [notFound] }))))
   const rows = '| # | Card |\n|---|---|\n| 7 | One row |\n| 8 | Two rows |\n| 9 | GitHub card |'
-  const ui = await $.ui.mount(message(`${rows}\n\nSee #1319 and #999.`))
+  const ui = await $.ui.mount(message(`${rows}\n\nSee [#1319](https://github.com/acme/pos-api/pull/1319) and [#999](https://github.com/acme/pos-api/pull/999).`))
   await clock.settle()
   await clock.settle()
-  // The numbered column counts 7, 8, 9: row numbers, so the table stays Claude Code's own.
+  // No reference in it: the table stays Claude Code's own.
   expect(await ui.find({ type: 'Markdown', text: rows })).toBeDefined()
   expect(await ui.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: '#999' })).toBeDefined()
@@ -183,11 +184,62 @@ test('leaves row numbers and numbers GitHub does not know as plain text', async 
   expect(texts.filter((t) => t.startsWith('x'))).toHaveLength(1)
 })
 
+// A bare number names no repo: in a reply it is as often a forum post or another project's PR.
+test('a bare #N and a PR column of numbers get no dot and no query', async ($, on) => {
+  const clock = mock.clock(on)
+  const runs: string[][] = []
+  on('process.run', ($, e) => {
+    runs.push([...e.argv])
+    return e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1: PR, n12: PR, n1465: PR } } }))
+  })
+  const fetches: string[] = []
+  on('http.fetch', ($, e) => (fetches.push(e.url), { value: { status: 200, ok: true, headers: {}, text: '{}' } }))
+  let serial = 0
+  for (const text of ['Read forum post #1 first.', 'Step #12, then closure #1.', 'Qonto invoice dialog (#2520) and #1465.', '| PR | Title |\n|---|---|\n| 1465 | a fix |\n| 12 | docs |', '| Issue | Title |\n|---|---|\n| #1 | a bug |']) {
+    const ui = await $.ui.mount({ ...message(text), requestId: `bare-${serial++}` })
+    await clock.settle()
+    await clock.settle()
+    expect(await ui.findAll({ type: 'Text', text: '⬤ ' })).toHaveLength(0)
+  }
+  expect(runs.filter((r) => r[1] === 'api')).toEqual([])
+  expect(fetches).toEqual([])
+})
+
+test('tells the model to name the repo of each reference, with the folder\'s repo when gh knows it', async ($, on) => {
+  mock.clock(on)
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok('{}')))
+  on('prompt.context', ($, e) => ({ blocks: e.blocks }))
+  const out = await $.prompt.context({ blocks: [{ name: 'currentDate', text: 'today' }] })
+  expect(out.blocks[0]).toEqual({ name: 'currentDate', text: 'today' })
+  expect(out.blocks[1]!.name).toBe('pullywog')
+  expect(out.blocks[1]!.text).toMatch(/markdown link .*owner\/repo#1234.*a bare #1234 stays plain text\. This folder's GitHub repo is acme\/pos-api\.$/)
+})
+
+test('the note to the model goes without the repo when gh does not answer within 2 s', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', () => new Promise(() => {}) as never)
+  on('prompt.context', ($, e) => ({ blocks: e.blocks }))
+  const pending = $.prompt.context({ blocks: [] })
+  await clock.advance(2000)
+  const out = await pending
+  expect(out.blocks).toHaveLength(1)
+  expect(out.blocks[0]!.text).toMatch(/a bare #1234 stays plain text\.$/)
+})
+
+test('the note to the model names no repo outside one', async ($, on) => {
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('prompt.context', ($, e) => ({ blocks: e.blocks }))
+  // A note from an earlier answer is replaced, never doubled.
+  const out = await $.prompt.context({ blocks: [{ name: 'pullywog', text: 'old' }] })
+  expect(out.blocks).toHaveLength(1)
+  expect(out.blocks[0]!.text).toMatch(/a bare #1234 stays plain text\.$/)
+})
+
 test('draws the GitHub-style card when cardStyle is github', { options: { cardStyle: 'github' } }, async ($, on) => {
   const clock = mock.clock(on)
   const pr = { ...PR, headRefName: 'fix/vat', baseRefName: 'main' }
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: pr } } }))))
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const texts = (await ui.findAll({ type: 'Text' })).map((t) => String(t.text))
@@ -212,7 +264,7 @@ test('moves the checks to their own row when a long login fills the GitHub-style
   const clock = mock.clock(on)
   const pr = { ...PR, author: { login: 'danielscainifiskaltrust-long' }, latestReviews: { nodes: [{ state: 'APPROVED', author: { login: 'me' } }] } }
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: pr } } }))))
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const texts = (await ui.findAll({ type: 'Text' })).map((t) => String(t.text))
@@ -239,7 +291,7 @@ test('a click tracks a PR in the band above the prompt, with actions for the sel
   })
   on('ui.toast', () => ({ value: undefined }))
   on('ui.copy', ($, e) => (copies.push(e.text), { value: { isCopied: true } }) as never)
-  const reply = await $.ui.mount(message('See #1319.'))
+  const reply = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const link = await reply.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })
@@ -355,7 +407,7 @@ test('keeps tracked PRs per session when shareTracked is off', { options: { shar
   expect(await band.find({ key: 'pullywog-select-acme/pos-api#1250' })).toBeUndefined()
   expect(await band.find({ key: 'pullywog-select-acme/pos-api#1' })).toBeUndefined()
 
-  const reply = await $.ui.mount(message('See #1319.'))
+  const reply = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const link = await reply.find({ type: 'Markdown', text: '[#1319](https://github.com/acme/pos-api/pull/1319)' })
@@ -506,7 +558,7 @@ test('sends the query on stdin, so 40 references fit past the Windows command-li
     return e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR } } }))
   })
   const numbers = Array.from({ length: 40 }, (_, i) => 1300 + i)
-  await $.ui.mount(message(numbers.map((n) => `#${n}`).join(', ')))
+  await $.ui.mount(message(numbers.map((n) => `acme/pos-api#${n}`).join(', ')))
   await clock.settle()
   await clock.settle()
   const graphql = calls.filter((c) => c.argv[1] === 'api')
@@ -766,7 +818,7 @@ test('a busy repo that does not change backs off to 5 min, and the transcript as
   })
   tracking(on, [1319])
   await $.ui.mount(bandEvent)
-  await $.ui.mount(message('See #1319.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   const start = asked
@@ -797,7 +849,7 @@ test('a null with no NOT_FOUND is a failure that retries, not a number GitHub do
   })
   tracking(on, [1319])
   await $.ui.mount(bandEvent)
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(await textOf(ui)).toContain('result of a timeout')
@@ -827,13 +879,13 @@ test('a rate limit holds every request until GitHub\'s reset, and says when', as
   })
   tracking(on, [1319])
   await $.ui.mount(bandEvent)
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(fetched).toBe(1)
   expect(await textOf(ui)).toMatch(/GitHub rate limit: retrying at \d\d:\d\d/)
   // A new reference while parked: no request, through HTTP or gh, and the same message.
-  const other = await $.ui.mount({ ...message('And #1320.'), requestId: 'req-2' })
+  const other = await $.ui.mount({ ...message('And [#1320](https://github.com/acme/pos-api/pull/1320).'), requestId: 'req-2' })
   await clock.settle()
   expect(await textOf(other)).toMatch(/GitHub rate limit: retrying at/)
   await clock.advance(100_000)
@@ -850,7 +902,7 @@ test('an empty answer from GitHub says HTTP 200, not gh', async ($, on) => {
   const clock = mock.clock(on)
   on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok('tok\n')))
   on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: '' } }))
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(await textOf(ui)).toContain('GitHub sent no data (HTTP 200)')
@@ -872,18 +924,18 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   tracking(on, [])
   await $.ui.mount(bandEvent)
   // #1307 is merged: acme/pos-api's schedule never comes round again.
-  await $.ui.mount(message('See #1307.'))
+  await $.ui.mount(message('See [#1307](https://github.com/acme/pos-api/pull/1307).'))
   await clock.settle()
   await clock.settle()
   await $.ui.mount({ ...message('And other/lib#3.'), requestId: 'req-2' })
   await clock.settle()
-  const ui = await $.ui.mount({ ...message('And #1320.'), requestId: 'req-3' })
+  const ui = await $.ui.mount({ ...message('And [#1320](https://github.com/acme/pos-api/pull/1320).'), requestId: 'req-3' })
   await clock.settle()
   expect(queries).toHaveLength(2)
   expect(await textOf(ui)).toMatch(/GitHub rate limit: retrying at/)
   await clock.advance(130_000)
   // The next draw of a message that holds #1320 asks for it.
-  const again = await $.ui.mount({ ...message('Still #1320.'), requestId: 'req-4' })
+  const again = await $.ui.mount({ ...message('Still [#1320](https://github.com/acme/pos-api/pull/1320).'), requestId: 'req-4' })
   await clock.settle()
   await clock.settle()
   expect(queries.slice(2).some((q) => q.includes('n1320:'))).toBe(true)
@@ -905,7 +957,7 @@ test('a repo\'s turn asks a busy PR every 10 s and its settled neighbour every 5
   })
   tracking(on, [1319, 1400])
   await $.ui.mount(bandEvent)
-  await $.ui.mount(message('See #1319 and #1400.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319) and [#1400](https://github.com/acme/pos-api/pull/1400).'))
   await clock.settle()
   await clock.settle()
   expect(asked).toEqual(['1319 1400'])
@@ -929,7 +981,7 @@ test('a rate limit with a reset days ahead parks for an hour at most', async ($,
   })
   tracking(on, [1319])
   await $.ui.mount(bandEvent)
-  const ui = await $.ui.mount(message('See #1319.'))
+  const ui = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(await textOf(ui)).toContain(`retrying at ${new Date(clock.now() + 3_600_000).toTimeString().slice(0, 5)}`)
@@ -956,12 +1008,12 @@ test('a draw every few seconds does not send a settled PR before its own 5 minut
   // The band only keeps the clock in step; the draws below drive every ask.
   tracking(on, [])
   await $.ui.mount(bandEvent)
-  await $.ui.mount(message('See #1319 and #1400.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319) and [#1400](https://github.com/acme/pos-api/pull/1400).'))
   await clock.settle()
   await clock.settle()
   for (let i = 0; i < 58; i++) {
     await clock.advance(5_000)
-    await $.ui.mount({ ...message('See #1319 and #1400.'), requestId: `req-${i}` })
+    await $.ui.mount({ ...message('See [#1319](https://github.com/acme/pos-api/pull/1319) and [#1400](https://github.com/acme/pos-api/pull/1400).'), requestId: `req-${i}` })
     await clock.settle()
   }
   expect(asked[0]).toBe('1319 1400')
@@ -980,13 +1032,13 @@ test('a number that never got an answer and keeps failing backs off with its rep
   })
   tracking(on, [1319])
   await $.ui.mount(bandEvent)
-  await $.ui.mount(message('See #1319.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   // 10 s, then 20 s, then 40 s: asked at 10 and 30 s within the first minute, not every 10 s.
   for (let i = 0; i < 6; i++) {
     await clock.advance(10_000)
-    await $.ui.mount({ ...message('See #1319.'), requestId: `req-${i}` })
+    await $.ui.mount({ ...message('See [#1319](https://github.com/acme/pos-api/pull/1319).'), requestId: `req-${i}` })
     await clock.settle()
   }
   expect(asked).toBe(3)
@@ -1021,7 +1073,7 @@ test('without gh: a gray ? on every reference, the install card, checked again a
     viewport: { columns: 120, rows: 40 },
     props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
   } as never)
-  const reply = await $.ui.mount(message('See #1319 and other/lib#3.'))
+  const reply = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319) and other/lib#3.'))
   await clock.settle()
   await clock.settle()
   const said = (await textsOf(reply)).map((t) => String(t.text))
@@ -1145,18 +1197,18 @@ test('/pullywog track takes #N, owner/repo#N and a GitHub URL; bare, it lists th
   expect(await run('track', 'soon')).toBe('soon is no PR reference')
   expect(await run('track', '#0')).toBe('#0 is no PR reference')
 
-  const reply = await $.ui.mount(message('See #1319, then other/lib#3.'))
+  const reply = await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319), then other/lib#3.'))
   await clock.settle()
   await clock.settle()
   // Newest first: the last reference of the reply leads, with its title once GitHub answered.
-  expect((await run('track')).split('\n')).toEqual(['newest first, /pullywog track one:', '  other/lib#3  Till says what is missing', '  #1319  fix: round VAT per line'])
+  expect((await run('track')).split('\n')).toEqual(['newest first, /pullywog track one:', '  other/lib#3  Till says what is missing', '  acme/pos-api#1319  fix: round VAT per line'])
   // A later reply leads; an older one drawn again keeps its place, as in Pi's reply order.
-  await $.ui.mount({ ...message('Then #1307.'), requestId: 'msg-2' })
+  await $.ui.mount({ ...message('Then [#1307](https://github.com/acme/pos-api/pull/1307).'), requestId: 'msg-2' })
   await clock.settle()
   await reply.unmount()
-  await $.ui.mount(message('See #1319, then other/lib#3.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319), then other/lib#3.'))
   await clock.settle()
-  expect((await run('track')).split('\n').slice(1).map((l) => l.trim().split(' ')[0])).toEqual(['#1307', 'other/lib#3', '#1319'])
+  expect((await run('track')).split('\n').slice(1).map((l) => l.trim().split(' ')[0])).toEqual(['acme/pos-api#1307', 'other/lib#3', 'acme/pos-api#1319'])
 
   expect(await run('track', '#1319')).toBe('tracking acme/pos-api#1319')
   expect(await run('track', 'other/lib#3')).toBe('tracking other/lib#3')
@@ -1218,7 +1270,7 @@ test('/pullywog: the help within 75 columns, and the github line in each state',
   expect(first).toContain('            x failed (× in the band) · ? gh not set up')
 
   mode = 'ok'
-  await $.ui.mount(message('See #1319 and other/lib#3.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319) and other/lib#3.'))
   await clock.settle()
   await clock.settle()
   // The next check counts the band's repos, which its timer asks on its own.
@@ -1228,7 +1280,7 @@ test('/pullywog: the help within 75 columns, and the github line in each state',
 
   mode = 'signed-out'
   await clock.advance(400_000)
-  await $.ui.mount({ ...message('Also #77.'), requestId: 'msg-2' })
+  await $.ui.mount({ ...message('Also [#77](https://github.com/acme/pos-api/pull/77).'), requestId: 'msg-2' })
   await clock.settle()
   await clock.settle()
   expect((await help()).at(-1)).toBe('github      signed out: run gh auth login')
@@ -1239,7 +1291,7 @@ test('/pullywog says when gh is missing', async ($, on) => {
   on('process.run', () => fails(-1, 'spawn gh ENOENT'))
   on('session.cwd', () => ({ value: '/work/shop' }))
   storeIn(on)
-  await $.ui.mount(message('See #1319.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toBe('github      gh not installed: https://cli.github.com, then gh auth login')
@@ -1254,7 +1306,7 @@ test('/pullywog says when GitHub\'s rate limit holds the checks', async ($, on) 
   })
   on('session.cwd', () => ({ value: '/work/pos-api' }))
   storeIn(on)
-  await $.ui.mount(message('See #1319.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toMatch(/^github {6}rate limited: retrying at \d\d:\d\d$/)
@@ -1278,7 +1330,7 @@ test('/pullywog: checks failing for another reason than access say so; an overdu
   })
   on('session.cwd', () => ({ value: '/work/pos-api' }))
   storeIn(on)
-  await $.ui.mount(message('See #1319.'))
+  await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319).'))
   await clock.settle()
   await clock.settle()
   expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toMatch(/^github {6}no answer from GitHub yet: .*HTTP 502/)
@@ -1312,12 +1364,12 @@ test('a bare /pullywog track lists the 20 newest references, each cut to 75 colu
   })
   on('session.cwd', () => ({ value: '/work/pos-api' }))
   storeIn(on)
-  await $.ui.mount(message(Array.from({ length: 25 }, (_, i) => `#${i + 1}`).join(', ')))
+  await $.ui.mount(message(Array.from({ length: 25 }, (_, i) => `acme/pos-api#${i + 1}`).join(', ')))
   await clock.settle()
   await clock.settle()
   const lines = bare((await $.command.run({ command: 'pullywog', args: 'track' } as never)).text).split('\n').slice(1)
   expect(lines).toHaveLength(20)
-  expect(lines[0]!.trim().startsWith('#25 ')).toBe(true)
+  expect(lines[0]!.trim().startsWith('acme/pos-api#25 ')).toBe(true)
   for (const line of lines) expect([...line].length).toBeLessThanOrEqual(75)
   expect(lines[0]!.endsWith('…')).toBe(true)
 })
