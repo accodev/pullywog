@@ -19,7 +19,9 @@ const agent = scratch('pi')
 writeFileSync(join(agent, 'models.json'), JSON.stringify({
   providers: { fake: { baseUrl: model, api: 'anthropic-messages', apiKey: 'fake', models: [{ id: 'fake-model' }] } },
 }))
-writeFileSync(join(agent, 'settings.json'), JSON.stringify({ defaultProvider: 'fake', defaultModel: 'fake-model', tuiMode: 'fullscreen' }))
+// radiusIntroShown: Pi 1.9 plays a Radius intro on the first fullscreen start, and its
+// sign-in prompt takes the keys the run sends.
+writeFileSync(join(agent, 'settings.json'), JSON.stringify({ defaultProvider: 'fake', defaultModel: 'fake-model', tuiMode: 'fullscreen', radiusIntroShown: true }))
 const env = { ...baseEnv(), PI_CODING_AGENT_DIR: agent }
 
 // npm run puts the repo's node_modules/.bin first in PATH, so a bare `pi` runs the devDependency.
