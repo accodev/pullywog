@@ -583,14 +583,17 @@ export function fit(runs: Run[], width: number): Run[] {
 
 // The user merges their own PRs, so the hint is for those only. GitHub lets UNSTABLE merge too:
 // its failing checks are not required, so it gets the hint in warn. A merged PR gets none: its
-// dot already says merged.
-export function mergeHint(item: Item, viewer: string): 'ready' | 'unstable' | undefined {
+// dot already says merged. DIRTY: the branch conflicts with its base, so it cannot merge until
+// the user resolves it.
+export function mergeHint(item: Item, viewer: string): 'ready' | 'unstable' | 'conflicts' | undefined {
   if (item.kind !== 'pr' || !viewer || item.author !== viewer) return undefined
   if (item.state !== 'OPEN') return undefined
   if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS') return 'ready'
+  if (item.mergeState === 'DIRTY') return 'conflicts'
   return item.mergeState === 'UNSTABLE' ? 'unstable' : undefined
 }
-const HINT_TONE = { ready: 'open', unstable: 'warn' } as const
+const HINT_TONE = { ready: 'open', unstable: 'warn', conflicts: 'closed' } as const
+const HINT_MARK = { ready: ' ⇡', unstable: ' ⇡', conflicts: ' ⇞' } as const
 
 function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number, viewer = ''): Run[] {
   const item = entry?.item
@@ -599,7 +602,7 @@ function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room:
   else runs.push({ text: entry?.access ? '? ' : `${DOT} `, tone: entry?.error || entry?.access ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
   // After the title, so a cut title keeps it; its cells count in the chip's width.
   const hint = item && mergeHint(item, viewer)
-  if (hint) runs.push({ text: ' ⇡', tone: HINT_TONE[hint], bold: true })
+  if (hint) runs.push({ text: HINT_MARK[hint], tone: HINT_TONE[hint], bold: true })
   return runs
 }
 
@@ -860,6 +863,7 @@ function helpLines(host: 'claude' | 'pi', version: string | undefined, g: Github
     row('marks', `${p('open', '⬤')} open · ${p('draft', '⬤')} draft · ${p('merged', '⬤')} merged · ${p('closed', '⬤')} closed · ${p('dim', '○')} loading`),
     row('', `${p('dim', 'x')} failed (${p('dim', '×')} in the band) · ${p('dim', '?')} gh not set up`),
     row('', `${p('open', '⇡')} green: ready to merge · ${p('warn', '⇡')} yellow: optional checks fail`),
+    row('', `${p('closed', '⇞')} red: merge conflicts · all three on your own open PRs only`),
     row('github', githubLine(g)),
   ]
 }

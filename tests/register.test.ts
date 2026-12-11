@@ -608,7 +608,7 @@ test('the band never draws wider than a narrow body, six to a row asked or not',
   expect(bottom).not.toMatch(/c: copy link/)
 })
 
-test('a ⇡ on your own PR: green when ready, yellow when unstable, none once merged', async ($, on) => {
+test('a ⇡ on your own PR: green when ready, yellow when unstable; a red ⇞ on conflicts; none once merged', async ($, on) => {
   const clock = mock.clock(on)
   // #1 has the longest title of its column, so its column's width comes from the chip with the ⇡.
   const own = (number: number, mergeStateStatus: string | null, over: Record<string, unknown> = {}) =>
@@ -618,9 +618,10 @@ test('a ⇡ on your own PR: green when ready, yellow when unstable, none once me
     n6: own(6, 'CLEAN', { isDraft: true }), n7: own(7, null), n8: { ...own(8, 'CLEAN'), author: { login: 'lgreen' } }, n1250: ISSUE,
     n9: own(9, 'HAS_HOOKS'), n10: own(10, 'UNKNOWN', { state: 'MERGED', mergedAt: MERGED.mergedAt }), n11: { ...own(11, 'UNSTABLE'), author: { login: 'lgreen' } },
     n12: { ...own(12, 'UNKNOWN', { state: 'MERGED', mergedAt: MERGED.mergedAt }), author: { login: 'lgreen' } }, n13: own(13, 'UNSTABLE', { isDraft: true }),
-    n14: own(14, 'CLEAN', { state: 'CLOSED', closedAt: MERGED.mergedAt }),
+    n14: own(14, 'CLEAN', { state: 'CLOSED', closedAt: MERGED.mergedAt }), n15: { ...own(15, 'DIRTY'), author: { login: 'lgreen' } },
+    n16: own(16, 'DIRTY', { state: 'MERGED', mergedAt: MERGED.mergedAt }),
   }
-  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 1250, 9, 10, 11, 12, 13, 14]
+  const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 1250, 9, 10, 11, 12, 13, 14, 15, 16]
   const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: numbers.map((number) => ({ repo: 'acme/pos-api', number })) } }
   on('store.get', ($, e) => ({ value: store[e.key] }) as never)
   on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
@@ -643,20 +644,41 @@ test('a ⇡ on your own PR: green when ready, yellow when unstable, none once me
     const walk = (d: unknown): [unknown, unknown] | undefined => {
       if (!d || typeof d !== 'object') return undefined
       const e = d as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
-      if (e.type === 'Text' && (e.children ?? []).join('') === ' ⇡') return [e.props?.color, e.props?.bold]
+      if (e.type === 'Text' && [' ⇡', ' ⇞'].includes((e.children ?? []).join(''))) return [(e.children ?? []).join('').trim(), e.props?.color, e.props?.bold]
       for (const c of e.children ?? []) { const hit = walk(c); if (hit) return hit }
       return undefined
     }
     return walk(await band.find({ key: `pullywog-select-acme/pos-api#${n}` }))
   }
-  expect(await markOf(1)).toEqual(['ansi256(2)', true])
-  expect(await markOf(9)).toEqual(['ansi256(2)', true])
-  expect(await markOf(4)).toEqual(['ansi256(3)', true])
-  for (const n of [2, 3, 5, 6, 7, 8, 1250, 10, 11, 12, 13, 14]) expect(await chipText(n)).not.toContain('⇡')
+  expect(await markOf(1)).toEqual(['⇡', 'ansi256(2)', true])
+  expect(await markOf(9)).toEqual(['⇡', 'ansi256(2)', true])
+  expect(await markOf(4)).toEqual(['⇡', 'ansi256(3)', true])
+  expect(await markOf(5)).toEqual(['⇞', 'ansi256(1)', true])
+  for (const n of [2, 3, 6, 7, 8, 1250, 10, 11, 12, 13, 14, 15, 16]) expect(await chipText(n)).not.toMatch(/[⇡⇞]/)
   const rows = await bandRows(band)
   // The ⇡ counts in its column's width: the full 3-cell gap follows it before the next chip.
   expect(rows[1]).toMatch(/⇡ {3}[ ▎]⬤/)
   rows.forEach((r, i) => expect(r.length + (i === 0 || i === rows.length - 1 ? 2 : 1)).toBeLessThanOrEqual(75))
+})
+
+test('no ⇞ on your own PR with conflicts while the viewer is unknown', async ($, on) => {
+  const clock = mock.clock(on)
+  const dirty = { ...PR, author: { login: 'me' }, mergeStateStatus: 'DIRTY' }
+  on('process.run', ($, e) => (e.argv[1] === 'repo' ? ok('acme/pos-api\n') : ok(JSON.stringify({ data: { viewer: null, repository: { n1319: dirty } } }))))
+  const store: Record<string, unknown> = { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [{ repo: 'acme/pos-api', number: 1319 }] } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  const band = await $.ui.mount({
+    plugin: 'pullywog', component: 'AbovePrompt', requestId: 'AbovePrompt', surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 115 },
+  } as never)
+  await clock.settle()
+  await clock.settle()
+  expect((await band.find({ key: 'pullywog-select-acme/pos-api#1319' }))!.children.map(shown).join('')).toContain('fix: round VAT per line')
+  expect((await bandRows(band)).join('\n')).not.toContain('⇞')
 })
 
 test('no ⇡ while the viewer is unknown; an idle band asks every 10 s while busy, every 5 min once settled', async ($, on) => {
