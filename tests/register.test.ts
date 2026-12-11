@@ -340,8 +340,8 @@ test('a click tracks a PR in the band above the prompt, with actions for the sel
   await band.press({ key: 'pullywog-c' })
   await clock.settle()
   const sent = JSON.parse(stdins[0]!) as { html: string; text: string }
-  expect(sent.text).toBe(`acme/pos-api#1319 fix: round VAT per line ${PR.url}`)
-  const fragment = `<a href="${PR.url}">acme/pos-api#1319</a> fix: round VAT per line`
+  expect(sent.text).toBe(`fix: round VAT per line (#1319)\n${PR.url}`)
+  const fragment = `<a href="${PR.url}">fix: round VAT per line</a> acme/pos-api#1319`
   expect(sent.html).toContain(`<!--StartFragment-->${fragment}<!--EndFragment-->`)
   // The header's offsets point at the fragment (all ASCII here, so bytes are characters).
   const start = Number(/StartFragment:(\d+)/.exec(sent.html)![1])
@@ -352,7 +352,7 @@ test('a click tracks a PR in the band above the prompt, with actions for the sel
   powershellWorks = false
   await band.press({ key: 'pullywog-c' })
   await clock.settle()
-  expect(copies).toEqual([`acme/pos-api#1319 fix: round VAT per line ${PR.url}`])
+  expect(copies).toEqual([`fix: round VAT per line (#1319)\n${PR.url}`])
 
   // f: the failing check's run (…/actions/runs/7) is re-run, failed jobs only.
   await band.press({ key: 'pullywog-f' })

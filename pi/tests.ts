@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
-  DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
+  DOT, paint, bandLines, bottomLine, cfHtml, chip, linkFormats, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
   HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, MINE_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
@@ -456,6 +456,14 @@ test('your own PR that cannot merge yet is asked every 5 s with no backoff; some
   const sched: Sched = { at: 0, delay: MINE_MS, print: '', errors: 0 }
   assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS - 1, 'me'), [])
   assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS, 'me'), [1])
+})
+
+test('c copies the title and number, then the link; the rich text links the title, then names the repo', () => {
+  const pr = item({ repo: 'accodev/pullywog', number: 58, title: 'feat!: one /pullywog command with help, track & <untrack>', url: 'https://github.com/accodev/pullywog/pull/58' })
+  const { name, html, text } = linkFormats(pr)
+  assert.equal(name, 'accodev/pullywog#58')
+  assert.equal(text, 'feat!: one /pullywog command with help, track & <untrack> (#58)\nhttps://github.com/accodev/pullywog/pull/58')
+  assert.ok(html.includes('<!--StartFragment--><a href="https://github.com/accodev/pullywog/pull/58">feat!: one /pullywog command with help, track &amp; &lt;untrack&gt;</a> accodev/pullywog#58<!--EndFragment-->'))
 })
 
 test('a push, a review or a comment that changes no count still counts as a change', () => {

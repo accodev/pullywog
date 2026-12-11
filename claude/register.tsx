@@ -349,11 +349,12 @@ const CLIPBOARD_PS =
   "$d.SetData('HTML Format', $in.html); $d.SetData('UnicodeText', $in.text); " +
   '[System.Windows.Forms.Clipboard]::SetDataObject($d, $true)'
 
-// `acme/shop#58` as a link, then the title: what a chat shows when it takes rich text.
+// The title as the link, then `acme/shop#58`: what a chat shows when it takes rich text. The plain
+// text names no repo on its first line, since the URL on the second names it.
 async function copyLink($: EngineInterface, item: Item, surface: RenderSurface) {
   const label = `${item.repo}#${item.number}`
-  const html = `<a href="${escapeHtml(item.url)}">${escapeHtml(label)}</a> ${escapeHtml(item.title)}`
-  const text = `${label} ${item.title} ${item.url}`
+  const html = `<a href="${escapeHtml(item.url)}">${escapeHtml(item.title)}</a> ${escapeHtml(label)}`
+  const text = `${item.title} (#${item.number})\n${item.url}`
   try {
     const out = await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', CLIPBOARD_PS], {
       stdin: JSON.stringify({ html: cfHtml(html), text }), timeoutMs: 15_000,
