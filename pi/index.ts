@@ -6,7 +6,7 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, helpLines, claimLabel, noteHandler, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
+  BATCH, bandLines, helpLines, claimLabel, noteHandler, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, MINE_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
 
@@ -175,7 +175,7 @@ export default function pullywog(pi: ExtensionAPI) {
       if (!hit) cache.set(key, { at: now, loading: false, error: rateMessage(parked) })
       return
     }
-    const numbers = toAsk(repoEntries(cache, repo), r.number, force, sched.get(repo.toLowerCase()), now)
+    const numbers = toAsk(repoEntries(cache, repo), r.number, force, sched.get(repo.toLowerCase()), now, viewer)
     if (!numbers.length) return
     for (const n of numbers) cache.set(keyFor(repo, n), { ...cache.get(keyFor(repo, n)), at: now, loading: true })
     const queued = queue.get(repo) ?? new Set<number>()
@@ -200,7 +200,7 @@ export default function pullywog(pi: ExtensionAPI) {
     const clean = await Promise.all(jobs.map((j) => fetchChunk(j.repo, j.numbers, start)))
     for (const repo of new Set(jobs.map((j) => j.repo))) {
       const failed = jobs.some((j, i) => j.repo === repo && !clean[i])
-      sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start))
+      sched.set(repo.toLowerCase(), nextSched(sched.get(repo.toLowerCase()), repoEntries(cache, repo).map(([, e]) => e), failed, start, viewer))
     }
     const answered = jobs.some((j) => j.numbers.some((n) => asked.delete(keyFor(j.repo, n))))
     // Pi keeps each message's drawn lines: invalidating them runs the transformer again.
@@ -531,10 +531,11 @@ export default function pullywog(pi: ExtensionAPI) {
     timers = [
       setInterval(reread, SHARED_READ_MS),
       setInterval(() => {
-        for (const d of duePolls(tracked, lookup, sched, Date.now())) d.numbers.forEach((number) => want({ repo: d.repo, number }))
+        for (const d of duePolls(tracked, lookup, sched, Date.now(), viewer)) d.numbers.forEach((number) => want({ repo: d.repo, number }))
         // Bare references wait for the folder's repo, which gh could not name while it was missing.
         if (access && cwdRepo === null) void askRepo()
-      }, FAST_MS),
+      // MINE_MS: the busiest tier. A tick that finds no repo due sends nothing.
+      }, MINE_MS),
     ]
   })
 
