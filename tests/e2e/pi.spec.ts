@@ -47,23 +47,36 @@ function selected(): number | null {
   return null
 }
 
-async function untrack(n: number): Promise<void> {
-  await term.send(`/untrack #${n}`)
+// The first Enter takes the completion menu's entry, the second runs the command. With no menu the
+// first runs it, and the second sends an empty editor, which Pi ignores.
+async function command(text: string): Promise<void> {
+  await term.send(text)
   await sleep(500)
-  term.write('\r') // the first Enter takes the completion menu's entry, the second runs the command
+  term.write('\r')
   await sleep(500)
   term.write('\r')
   await sleep(1000)
 }
 
+const untrack = (n: number) => command(`/pullywog untrack #${n}`)
+
 try {
   await sleep(8000)
-  await term.send(`/track #${A}`)
-  await sleep(500)
-  term.write('\r')
+  await command(`/pullywog track #${A}`)
   checks['band'] = await term.wait(t => t.includes('tracked prs') && t.includes(`#${A}`), 40, 'band')
+  checks['/pullywog track says what it tracks'] = await term.wait(t => t.includes(`tracking ${REPO}#${A}`), 20, 'track-said')
   // The chip loads its title from GitHub: more than the number shows.
   checks['chip loaded'] = await term.wait(t => t.split('\n').some(l => /^ [ ▎]⬤ #/.test(l) && l.includes(`⬤ #${A} `)), 40, 'chip')
+
+  await command('/pullywog trak')
+  checks['/pullywog with a bad subcommand'] = await term.wait(t => t.includes('unknown: trak · /pullywog help | track [#1234] | untrack #1234'), 20, 'unknown')
+  await command('/pullywog help')
+  checks['/pullywog help'] = await term.wait(t => /pullywog \d+\.\d+\.\d+ · GitHub PRs in the transcript/.test(t) && t.includes('alt+a: focus') && t.includes('a approve (twice) · r request changes · f re-run failed') && /github +signed in · \d+ repos?( · next check in \d+ s)? *$/m.test(t), 20, 'help')
+  term.dump('help')
+  // Each mark in its state's palette color: green open, gray draft, magenta merged, red closed.
+  const marks = term.find('marks       ⬤')
+  const fgs = marks ? [12, 21, 31, 42].map((dx) => term.cell(marks[0] - 1 + dx, marks[1] - 1).fg) : []
+  checks['/pullywog marks in state colors'] = fgs.join() === 'p2,p8,p5,p1'
 
   await term.send('PULLYWOG_E2E_REPLY')
   await sleep(500)
@@ -78,6 +91,8 @@ try {
     checks['card closes'] = await term.wait(t => !t.includes(`github.com/${REPO}/pull/${B}`), 10, 'unhover')
     term.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`) // a plain click tracks it
     checks['click tracks'] = await term.wait(() => bandChip(B) !== null, 20, 'click')
+    // Only the command says what it tracked: a click is silent, as in Claude Code.
+    checks['a click tracks silently'] = !term.text().includes(`tracking ${REPO}#${B}`)
   } else {
     checks['hover card'] = false
   }
@@ -119,6 +134,7 @@ try {
 
   for (const n of [A, B]) if (bandChip(n)) await untrack(n)
   checks['untracked'] = await term.wait(t => !t.includes('tracked prs'), 20, 'untracked')
+  checks['/pullywog untrack says what it stopped'] = term.text().includes(`stopped tracking ${REPO}#`)
 } finally {
   await term.stop()
 }

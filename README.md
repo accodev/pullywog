@@ -82,13 +82,19 @@ pi install npm:@accodev/pullywog
 
 Run `/reload` to load it. In Pi's fullscreen mode it works as in Claude Code.
 
-Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots still show, and these commands replace the clicks:
+Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots still show, and `/pullywog track` and `Alt+A` replace the clicks.
 
-| Command or key | Effect |
+## Commands
+
+Both agents have one command, `/pullywog`, with these subcommands:
+
+| Command | Effect |
 |---|---|
-| `/track #1234` | Tracks a PR. With no argument it lists this session's references. |
-| `/untrack #1234` | Stops tracking it. |
-| `Alt+A` | Moves to the band, where the keys above work. |
+| `/pullywog` or `/pullywog help` | Shows what the dots and keys mean, and whether pullywog can read GitHub: signed in, signed out, gh missing or rate limited, and when it checks next. |
+| `/pullywog track #1234` | Tracks a PR or issue: `#1234`, `owner/repo#1234` or a GitHub link. A bare `#1234` is in the session folder's repo. With no reference it lists this session's references; Pi lets you pick one. |
+| `/pullywog untrack #1234` | Stops tracking it. |
+
+Before 2.0.0 these were `/track` and `/untrack`.
 
 ## Settings
 

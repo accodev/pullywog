@@ -1114,3 +1114,210 @@ test('signed out: the sign-in card; an unreadable repo: its own card, other repo
   expect(said.join('|')).toContain(' if the org needs SSO.')
   expect(said.join('|')).not.toContain(SETUP[0])
 })
+
+// The help as the transcript shows it: colors dropped.
+const bare = (s: string | undefined) => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '')
+const storeIn = (on: Parameters<typeof mock.clock>[0], store: Record<string, unknown> = {}) => {
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => ((store[e.key] = e.value), { value: undefined }) as never)
+  on('store.delete', ($, e) => (delete store[e.key], { value: undefined }) as never)
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  return store
+}
+
+test('/pullywog track takes #N, owner/repo#N and a GitHub URL; bare, it lists the session\'s references; untrack stops', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1307: MERGED, n1250: ISSUE, n3: { ...ISSUE, number: 3, url: 'https://github.com/other/lib/issues/3' } } } }))
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  const store = storeIn(on)
+  const run = async (command: string, args = '') => {
+    const out = await $.command.run({ command: 'pullywog', args: `${command} ${args}` } as never)
+    // The answer is for the person: the model never reads it.
+    expect(out.isTextDisplayOnly).toBe(true)
+    return bare(out.text)
+  }
+
+  expect(await run('track')).toBe('no PR references in this session yet: /pullywog track #1234')
+  expect(await run('track', 'soon')).toBe('soon is no PR reference')
+  expect(await run('track', '#0')).toBe('#0 is no PR reference')
+
+  const reply = await $.ui.mount(message('See #1319, then other/lib#3.'))
+  await clock.settle()
+  await clock.settle()
+  // Newest first: the last reference of the reply leads, with its title once GitHub answered.
+  expect((await run('track')).split('\n')).toEqual(['newest first, /pullywog track one:', '  other/lib#3  Till says what is missing', '  #1319  fix: round VAT per line'])
+  // A later reply leads; an older one drawn again keeps its place, as in Pi's reply order.
+  await $.ui.mount({ ...message('Then #1307.'), requestId: 'msg-2' })
+  await clock.settle()
+  await reply.unmount()
+  await $.ui.mount(message('See #1319, then other/lib#3.'))
+  await clock.settle()
+  expect((await run('track')).split('\n').slice(1).map((l) => l.trim().split(' ')[0])).toEqual(['#1307', 'other/lib#3', '#1319'])
+
+  expect(await run('track', '#1319')).toBe('tracking acme/pos-api#1319')
+  expect(await run('track', 'other/lib#3')).toBe('tracking other/lib#3')
+  expect(await run('track', 'https://github.com/acme/pos-api/pull/1307')).toBe('tracking acme/pos-api#1307')
+  // Twice is once.
+  expect(await run('track', '1319')).toBe('tracking acme/pos-api#1319')
+  await clock.settle()
+  const items = () => ((store['tracked.repo.acme/pos-api'] as { items: { repo: string; number: number }[] } | undefined)?.items ?? []).map((t) => `${t.repo}#${t.number}`)
+  expect(items()).toEqual(['acme/pos-api#1319', 'other/lib#3', 'acme/pos-api#1307'])
+
+  expect(await run('untrack', '#1319')).toBe('stopped tracking acme/pos-api#1319')
+  expect(await run('untrack', 'nothing')).toBe('/pullywog untrack owner/repo#1234')
+  await clock.settle()
+  expect(items()).toEqual(['other/lib#3', 'acme/pos-api#1307'])
+})
+
+test('one /pullywog command, with its subcommands in the argument hint', async ($, on) => {
+  const specs: { name: string; argumentHint?: string; description: string }[] = []
+  on('command.register', ($, e) => (specs.push(e as never), { value: { command: (e as { name: string }).name } }) as never)
+  on('session.start', ($, e) => e as never)
+  await $.session.start({ source: 'startup', cwd: '/work/pos-api' } as never)
+  expect(specs.map((c) => c.name)).toEqual(['pullywog'])
+  expect(specs[0]!.argumentHint).toBe('help | track [#1234] | untrack #1234')
+})
+
+test('/pullywog help is the help; an unknown subcommand gives one line of usage', async ($, on) => {
+  on('process.run', () => fails(-1, 'spawn gh ENOENT'))
+  on('session.cwd', () => ({ value: '/work/shop' }))
+  storeIn(on)
+  const help = bare((await $.command.run({ command: 'pullywog', args: 'help' } as never)).text)
+  expect(help).toBe(bare((await $.command.run({ command: 'pullywog' } as never)).text))
+  expect(help).toContain('track       click a reference, or /pullywog track #1234 · untrack #1234')
+  expect(bare((await $.command.run({ command: 'pullywog', args: 'trak #1' } as never)).text)).toBe('unknown: trak · /pullywog help | track [#1234] | untrack #1234')
+})
+
+test('/pullywog: the help within 75 columns, and the github line in each state', async ($, on) => {
+  const clock = mock.clock(on)
+  let mode: 'not-yet' | 'signed-out' | 'ok' = 'not-yet'
+  on('process.run', ($, e) => {
+    if (mode === 'signed-out') return fails(4, 'To get started with GitHub CLI, please run:  gh auth login\n')
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n3: { ...ISSUE, number: 3 } } } }))
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  storeIn(on)
+  const help = async () => bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n')
+
+  const first = await help()
+  expect(first[0]).toMatch(/^(\d+\.\d+\.\d+ · )?GitHub PRs in the transcript$/)
+  expect(first.at(-1)).toBe('github      not checked yet')
+  for (const line of first) expect([...line].length).toBeLessThanOrEqual(75)
+  expect(first).toContain('band        ctrl+x tab: focus · ↑ ↓ pick · esc back')
+  expect(first).toContain('fold        [-] above the band, or ctrl+x ctrl+a')
+  // The dots in their states' colors, as the transcript draws them.
+  const out = await $.command.run({ command: 'pullywog' } as never)
+  expect(out.isTextDisplayOnly).toBe(true)
+  expect(String(out.text)).toContain('\x1b[32m⬤\x1b[39m open · \x1b[90m⬤\x1b[39m draft · \x1b[35m⬤\x1b[39m merged · \x1b[31m⬤\x1b[39m closed')
+  expect(first).toContain('            x failed (× in the band) · ? gh not set up')
+
+  mode = 'ok'
+  await $.ui.mount(message('See #1319 and other/lib#3.'))
+  await clock.settle()
+  await clock.settle()
+  // The next check counts the band's repos, which its timer asks on its own.
+  await $.command.run({ command: 'pullywog', args: 'track #1319' } as never)
+  await clock.settle()
+  expect((await help()).at(-1)).toMatch(/^github {6}signed in · 2 repos · next check in \d+ s$/)
+
+  mode = 'signed-out'
+  await clock.advance(400_000)
+  await $.ui.mount({ ...message('Also #77.'), requestId: 'msg-2' })
+  await clock.settle()
+  await clock.settle()
+  expect((await help()).at(-1)).toBe('github      signed out: run gh auth login')
+})
+
+test('/pullywog says when gh is missing', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', () => fails(-1, 'spawn gh ENOENT'))
+  on('session.cwd', () => ({ value: '/work/shop' }))
+  storeIn(on)
+  await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toBe('github      gh not installed: https://cli.github.com, then gh auth login')
+})
+
+test('/pullywog says when GitHub\'s rate limit holds the checks', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return { value: { exitCode: 1, stdout: '', stderr: 'gh: API rate limit exceeded for user (HTTP 403)', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  storeIn(on)
+  await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toMatch(/^github {6}rate limited: retrying at \d\d:\d\d$/)
+})
+
+test('/pullywog prints no color codes where the terminal takes none (NO_COLOR)', async ($, on) => {
+  on('process.run', () => fails(-1, 'spawn gh ENOENT'))
+  on('session.cwd', () => ({ value: '/work/shop' }))
+  storeIn(on)
+  const out = await $.command.run({ command: 'pullywog', presentation: { isColorless: true } } as never)
+  expect(String(out.text)).not.toContain('\x1b[')
+  expect(String(out.text)).toContain('⬤ open · ⬤ draft')
+})
+
+test('/pullywog: checks failing for another reason than access say so; an overdue check names no time', async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return fails(1, 'HTTP 502')
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  storeIn(on)
+  await $.ui.mount(message('See #1319.'))
+  await clock.settle()
+  await clock.settle()
+  expect(bare((await $.command.run({ command: 'pullywog' } as never)).text).split('\n').at(-1)).toMatch(/^github {6}no answer from GitHub yet: .*HTTP 502/)
+})
+
+test('/pullywog track and untrack change the saved list with the band off too', { options: { trackedBand: false } }, async ($, on) => {
+  const clock = mock.clock(on)
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: PR, n1307: MERGED } } }))
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  const store = storeIn(on, { 'tracked.repo.acme/pos-api': { at: Date.now(), items: [{ repo: 'acme/pos-api', number: 1307 }] } })
+  const items = () => ((store['tracked.repo.acme/pos-api'] as { items: { repo: string; number: number }[] }).items).map((t) => t.number)
+  expect(bare((await $.command.run({ command: 'pullywog', args: 'untrack #1307' } as never)).text)).toBe('stopped tracking acme/pos-api#1307')
+  await clock.settle()
+  expect(items()).toEqual([])
+  expect(bare((await $.command.run({ command: 'pullywog', args: 'track #1319' } as never)).text)).toBe('tracking acme/pos-api#1319')
+  await clock.settle()
+  expect(items()).toEqual([1319])
+})
+
+test('a bare /pullywog track lists the 20 newest references, each cut to 75 columns', async ($, on) => {
+  const clock = mock.clock(on)
+  const long = { ...PR, title: 'a title far longer than any line of the help should ever let it run, on and on' }
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return fails(1, 'no oauth token found for github.com\n')
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`n${i + 1}`, { ...long, number: i + 1 }])) } }))
+  })
+  on('session.cwd', () => ({ value: '/work/pos-api' }))
+  storeIn(on)
+  await $.ui.mount(message(Array.from({ length: 25 }, (_, i) => `#${i + 1}`).join(', ')))
+  await clock.settle()
+  await clock.settle()
+  const lines = bare((await $.command.run({ command: 'pullywog', args: 'track' } as never)).text).split('\n').slice(1)
+  expect(lines).toHaveLength(20)
+  expect(lines[0]!.trim().startsWith('#25 ')).toBe(true)
+  for (const line of lines) expect([...line].length).toBeLessThanOrEqual(75)
+  expect(lines[0]!.endsWith('…')).toBe(true)
+})

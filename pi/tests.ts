@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fc from 'fast-check'
+import { readFileSync } from 'node:fs'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
+  HELP_WIDTH, USAGE, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -683,4 +684,105 @@ test('signing in later clears the signed-out state without a restart', async () 
   clock = TOKEN_RETRY_MS
   assert.equal(classifyAccess(await gql('q')), undefined)
   assert.equal(fetched, 1)
+})
+
+test('/pullywog track and untrack read #N, a bare N, owner/repo#N and a GitHub URL, and nothing else', () => {
+  assert.deepEqual(parseRef(' #1234 '), { repo: null, number: 1234 })
+  assert.deepEqual(parseRef('1234'), { repo: null, number: 1234 })
+  assert.deepEqual(parseRef('acme/shop#58'), { repo: 'acme/shop', number: 58 })
+  assert.deepEqual(parseRef('https://github.com/acme/pos-api/pull/1319'), { repo: 'acme/pos-api', number: 1319 })
+  assert.equal(parseRef('soon'), null)
+  assert.equal(parseRef(''), null)
+  assert.equal(parseRef('#0'), null)
+  assert.equal(parseRef('0'), null)
+  assert.equal(parseRef('acme/shop#0'), null)
+})
+
+test('the github line says each state: not checked, no gh, signed out, rate limited, signed in', () => {
+  const at = new Date(2026, 0, 2, 14, 5).getTime()
+  assert.equal(githubLine({ signedIn: false, repos: 0 }), 'not checked yet')
+  assert.equal(githubLine({ access: 'no-gh', signedIn: false, repos: 0 }), 'gh not installed: https://cli.github.com, then gh auth login')
+  assert.equal(githubLine({ access: 'signed-out', signedIn: true, repos: 2 }), 'signed out: run gh auth login')
+  assert.equal(githubLine({ limitedUntil: at, signedIn: true, repos: 2 }), 'rate limited: retrying at 14:05')
+  assert.equal(githubLine({ signedIn: true, repos: 3, nextMs: 7_200 }), 'signed in · 3 repos · next check in 8 s')
+  assert.equal(githubLine({ signedIn: true, repos: 1 }), 'signed in · 1 repo')
+  // An overdue check promises no time: it waits for a draw or the band's timer.
+  assert.equal(githubLine({ signedIn: true, repos: 2, nextMs: 0 }), 'signed in · 2 repos')
+  // Checks that fail for another reason than access say so, cut to the help's width.
+  assert.equal(githubLine({ signedIn: false, failing: 'HTTP 502', repos: 1 }), 'no answer from GitHub yet: HTTP 502')
+  const long = githubLine({ signedIn: false, failing: `GitHub sent no data (${'x'.repeat(100)})\nmore`, repos: 1 })
+  assert.equal(long.length, HELP_WIDTH - 12)
+  assert.ok(long.endsWith('…'))
+})
+
+test('the next check is the soonest of the counted repos, never a merged one\'s Infinity', () => {
+  const sched = new Map<string, Sched>([
+    ['acme/shop', { at: 1_000, delay: FAST_MS, print: '', errors: 0 }],
+    ['acme/pos-api', { at: 0, delay: SLOW_MS, print: '', errors: 0 }],
+    ['other/lib', { at: 0, delay: Infinity, print: '', errors: 0 }],
+  ])
+  assert.equal(nextCheck(sched, ['acme/shop', 'Acme/Pos-Api'], 3_000), 8_000)
+  assert.equal(nextCheck(sched, ['other/lib'], 3_000), undefined)
+  assert.equal(nextCheck(sched, ['acme/shop'], 60_000), 0)
+})
+
+test('/pullywog: each host\'s keys, colored marks, and every line within 80 columns in every state', () => {
+  const states = [
+    { signedIn: false, repos: 0 },
+    { access: 'no-gh' as const, signedIn: false, repos: 0 },
+    { access: 'signed-out' as const, signedIn: false, repos: 0 },
+    { limitedUntil: Date.now() + 60_000, signedIn: true, repos: 1 },
+    { signedIn: true, repos: 12, nextMs: 299_000 },
+    { signedIn: false, failing: 'x'.repeat(200), repos: 3 },
+  ]
+  for (const host of ['claude', 'pi'] as const) {
+    for (const g of states) {
+      const lines = helpLines(host, '1.5.0', g)
+      for (const line of lines) assert.ok([...plain(line)].length <= 75, `${host}: ${plain(line)}`)
+      assert.equal(plain(lines.at(-1)!), `github      ${githubLine(g)}`)
+      assert.equal(lines[0], 'pullywog 1.5.0 · GitHub PRs in the transcript')
+      // Claude Code prints `pullywog: ` before a plugin command's output.
+      assert.equal(helpLines(host, '1.5.0', g, true, false)[0], '1.5.0 · GitHub PRs in the transcript')
+      assert.equal(helpLines(host, undefined, g, true, false)[0], 'GitHub PRs in the transcript')
+    }
+  }
+  const pi = helpLines('pi', undefined, { signedIn: false, repos: 0 })
+  assert.equal(pi[0], 'pullywog · GitHub PRs in the transcript')
+  assert.ok(pi.includes('band        alt+a: focus · ↑ ↓ pick · esc back'))
+  assert.ok(pi.includes('fold        click [-] or [+] at the end of the top line'))
+  assert.ok(pi.includes('track       click a reference, or /pullywog track #1234 · untrack #1234'))
+  assert.ok(pi.includes("            /pullywog track alone: pick one of this session's references"))
+  const claude = helpLines('claude', undefined, { signedIn: false, repos: 0 }).map(plain)
+  assert.ok(claude.includes('band        ctrl+x tab: focus · ↑ ↓ pick · esc back'))
+  assert.ok(claude.includes('fold        [-] above the band, or ctrl+x ctrl+a'))
+  // The dots in the states' colors, as the transcript's.
+  const marks = pi.find((l) => l.startsWith('marks'))!
+  assert.ok(marks.includes(`${paint('open', DOT)} open · ${paint('draft', DOT)} draft · ${paint('merged', DOT)} merged · ${paint('closed', DOT)} closed`))
+  // The failed mark as the transcript draws it, and the band's beside it.
+  assert.ok(claude.includes('            x failed (× in the band) · ? gh not set up'))
+  assert.deepEqual(helpLines('pi', undefined, { signedIn: false, repos: 0 }, false), pi.map(plain))
+})
+
+// claude/register.tsx cannot import pi/prs.ts: its copy of the help must not drift.
+test('claude/register.tsx holds the same help text as pi/prs.ts', () => {
+  const block = (file: string) => {
+    const src = readFileSync(new URL(file, import.meta.url), 'utf8')
+    const m = /\/\/ ---- shared help: begin ----\n[\s\S]*?\/\/ ---- shared help: end ----\n/.exec(src)
+    assert.ok(m, `${file} has no shared help block`)
+    return m[0]
+  }
+  const pi = block('./prs.ts')
+  assert.ok(pi.includes('function helpLines(') && pi.includes('function githubLine('))
+  assert.equal(block('../claude/register.tsx'), pi)
+})
+
+test('/pullywog reads its subcommand: none or help, track, untrack, anything else unknown', () => {
+  assert.deepEqual(parseCommand(''), { sub: 'help', rest: '' })
+  assert.deepEqual(parseCommand('  HELP '), { sub: 'help', rest: '' })
+  assert.deepEqual(parseCommand('track'), { sub: 'track', rest: '' })
+  assert.deepEqual(parseCommand('Track  acme/shop#58 '), { sub: 'track', rest: 'acme/shop#58' })
+  assert.deepEqual(parseCommand('untrack #12'), { sub: 'untrack', rest: '#12' })
+  assert.deepEqual(parseCommand('#12'), { sub: 'unknown', word: '#12' })
+  assert.equal(unknownLine('trak'), `unknown: trak · ${USAGE}`)
+  assert.ok(unknownLine('x'.repeat(200)).length <= HELP_WIDTH)
 })

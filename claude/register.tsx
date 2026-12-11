@@ -203,10 +203,11 @@ async function trackedKey($: EngineInterface) {
   return repo ? `tracked.repo.${repo}` : `tracked.dir.${await $.session.cwd()}`
 }
 
-function loadTracked($: EngineInterface) {
-  if (trackedLoaded) return
+let trackedLoading: Promise<void> = Promise.resolve()
+function loadTracked($: EngineInterface): Promise<void> {
+  if (trackedLoaded) return trackedLoading
   trackedLoaded = true
-  void (async () => {
+  return (trackedLoading = (async () => {
     listKey = await trackedKey($)
     const earlier = savedItems(await $.store.get(listKey))
     listReadAt = Date.now()
@@ -237,7 +238,7 @@ function loadTracked($: EngineInterface) {
         if (!other || typeof other.at !== 'number' || Date.now() - other.at > TRACKED_TTL_MS) await $.store.delete(key)
       }
     }
-  })().catch(() => undefined)
+  })().catch(() => undefined))
 }
 
 // A shared list changes in other sessions too: read it again, at most every SHARED_READ_MS. The
@@ -265,19 +266,21 @@ function changeTracked($: EngineInterface, change: (items: Tracked[]) => Tracked
   const key = listKey
   if (!key) return // the list has not loaded yet: loadTracked merges this session's clicks in
   listReadAt = Date.now()
-  void (async () => {
+  // One write at a time: two changes that read the list before either wrote would drop the first.
+  writing = writing.then(async () => {
     const items = change(savedItems(await $.store.get(key)))
     await $.store.set(key, { at: Date.now(), items } satisfies SavedList)
     if (key !== listKey) return
     tracked = items
     if (selected && !tracked.some((t) => keyFor(t.repo, t.number) === selected)) selected = null
     $.ui.invalidate('ui.render')
-  })().catch(() => undefined)
+  }).catch(() => undefined)
 }
+let writing: Promise<void> = Promise.resolve()
 
 function track($: EngineInterface, repo: string, number: number) {
   // A click can come before the band ever drew: the session's list loads here, the click merges in.
-  loadTracked($)
+  void loadTracked($)
   const key = keyFor(repo, number)
   selected = key
   changeTracked($, (items) => (items.some((t) => keyFor(t.repo, t.number) === key) ? items : [...items, { repo, number }]))
@@ -882,6 +885,153 @@ function mergeHint(item: Item, who: string): 'ready' | 'unstable' | undefined {
 const HINT_COLOR = { ready: C.open, unstable: C.warn }
 const short = (url: string) => url.replace(/^https:\/\//, '')
 
+// ---------- /pullywog ----------
+
+// References in this session's replies, by label, newest last: a bare /pullywog track lists them.
+const seen = new Map<string, Ref>()
+// A message draws again on every change, and an older one redrawn would jump to the front: each
+// message counts once, at its first draw, as Pi counts a reply when it ends.
+const remembered = new Set<string>()
+function remember(id: string, refs: Ref[]) {
+  if (remembered.has(id)) return
+  remembered.add(id)
+  for (const r of refs) {
+    const k = r.repo ? `${r.repo}#${r.number}` : `#${r.number}`
+    seen.delete(k)
+    seen.set(k, { repo: r.repo, number: r.number, label: k })
+  }
+}
+
+// What /pullywog track and untrack take: a reference as the transcript reads it, or a bare number.
+function parseRef(arg: string): Ref | null {
+  const r = refsIn(arg.trim())[0]
+  if (r) return r.number > 0 ? r : null
+  // GitHub numbers start at 1.
+  const n = /^#?0*([1-9]\d*)$/.exec(arg.trim())
+  return n ? { repo: null, number: Number(n[1]), label: `#${n[1]}` } : null
+}
+
+// The command's output is text, not elements. SGR 30-37 and 90 are the 16 palette slots the
+// ansi256(n < 16) rule protects, so a terminal theme recolors them.
+const SGR = { open: 32, merged: 35, closed: 31, draft: 90, warn: 33, dim: 90 } as const
+type Tone = keyof typeof SGR
+const paint = (tone: Tone, text: string) => `\x1b[${SGR[tone]}m${text}\x1b[39m`
+
+// ---- shared help: begin ----
+// The text between these markers is the same in pi/prs.ts and claude/register.tsx, which cannot
+// import: pi/tests.ts checks that the two copies match.
+// What pullywog knows about GitHub, for the help's last line. `signedIn`: some query got an answer.
+// `failing`: why the last queries got none, when that is not access or a rate limit.
+type GithubState = { access?: 'no-gh' | 'signed-out'; limitedUntil?: number; signedIn: boolean; failing?: string; repos: number; nextMs?: number }
+
+// The widest help line: Claude Code's `  ⎿  ` gutter takes 5 of an 80-column terminal, Pi's 1.
+const HELP_WIDTH = 75
+const cutTo = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s)
+
+function githubLine(g: GithubState): string {
+  if (g.access === 'no-gh') return 'gh not installed: https://cli.github.com, then gh auth login'
+  if (g.access === 'signed-out') return 'signed out: run gh auth login'
+  if (g.limitedUntil) return `rate limited: retrying at ${new Date(g.limitedUntil).toTimeString().slice(0, 5)}`
+  if (!g.signedIn) return g.failing ? cutTo(`no answer from GitHub yet: ${g.failing.split('\n')[0]}`, HELP_WIDTH - 12) : 'not checked yet'
+  // An overdue check waits for a draw or the band's timer: no time to promise then.
+  const next = g.nextMs === undefined || g.nextMs <= 0 ? '' : ` · next check in ${Math.ceil(g.nextMs / 1000)} s`
+  return `signed in · ${g.repos} repo${g.repos === 1 ? '' : 's'}${next}`
+}
+
+// The /pullywog help, the same text in both agents with each host's own keys. Every line fits
+// HELP_WIDTH, so the transcript never wraps one in the middle of a column.
+// `named`: false where the host already prints the plugin's name before a command's output.
+function helpLines(host: 'claude' | 'pi', version: string | undefined, g: GithubState, color = true, named = true): string[] {
+  const p = (tone: Tone, s: string) => (color ? paint(tone, s) : s)
+  const row = (name: string, text: string) => `${name.padEnd(12)}${text}`
+  const claude = host === 'claude'
+  return [
+    [named ? 'pullywog' : '', version ?? ''].filter(Boolean).join(' ').concat(named || version ? ' · ' : '', 'GitHub PRs in the transcript'),
+    '',
+    row('references', '#1234, owner/repo#1234 or a GitHub link get a state dot'),
+    row('', claude ? 'hover: card · ctrl+click a link in the card: open it' : 'hover: card · ctrl+click a reference: open it'),
+    row('track', 'click a reference, or /pullywog track #1234 · untrack #1234'),
+    ...(claude ? [] : [row('', '/pullywog track alone: pick one of this session\'s references')]),
+    row('band', `${claude ? 'ctrl+x tab' : 'alt+a'}: focus · ↑ ↓ pick · esc back`),
+    row('', 'a approve (twice) · r request changes · f re-run failed'),
+    row('', "o open · c copy link · x remove · a and r: others' PRs"),
+    row('fold', claude ? '[-] above the band, or ctrl+x ctrl+a' : 'click [-] or [+] at the end of the top line'),
+    row('marks', `${p('open', '⬤')} open · ${p('draft', '⬤')} draft · ${p('merged', '⬤')} merged · ${p('closed', '⬤')} closed · ${p('dim', '○')} loading`),
+    row('', `${p('dim', 'x')} failed (${p('dim', '×')} in the band) · ${p('dim', '?')} gh not set up`),
+    row('', `${p('open', '⇡')} green: ready to merge · ${p('warn', '⇡')} yellow: optional checks fail`),
+    row('github', githubLine(g)),
+  ]
+}
+
+// `/pullywog <sub> <rest>`: the one command both agents register.
+type Sub = { sub: 'help' | 'track' | 'untrack'; rest: string } | { sub: 'unknown'; word: string }
+const SUBS = ['help', 'track', 'untrack'] as const
+const USAGE = '/pullywog help | track [#1234] | untrack #1234'
+function parseCommand(args: string): Sub {
+  const [word = '', ...rest] = args.trim().split(/\s+/)
+  const sub = word.toLowerCase()
+  if (!sub) return { sub: 'help', rest: '' }
+  return (SUBS as readonly string[]).includes(sub) ? { sub: sub as 'help' | 'track' | 'untrack', rest: rest.join(' ') } : { sub: 'unknown', word }
+}
+// One line: the help would push the mistake off a short screen.
+const unknownLine = (word: string) => `unknown: ${cutTo(word, 12)} · ${USAGE}`
+// ---- shared help: end ----
+
+async function pluginVersion($: EngineInterface): Promise<string | undefined> {
+  try {
+    const raw = await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)
+    return String((JSON.parse(String(raw)) as { version?: unknown }).version ?? '') || undefined
+  } catch {
+    return undefined
+  }
+}
+
+function githubState(): GithubState {
+  const repos = [...new Set([...tracked.map((t) => t.repo), ...[...seen.values()].flatMap((r) => repoOf(r) ?? [])].map((r) => r.toLowerCase()))]
+  const at = now()
+  // Only the band's timer asks on its own: a repo seen only in the transcript waits for a draw.
+  const due = [...new Set(tracked.map((t) => t.repo.toLowerCase()))].flatMap((r) => {
+    const s = sched.get(r)
+    return s && s.delay < Infinity ? [s.at + s.delay - at] : []
+  })
+  const failed = [...cache.values()].filter((e) => e.error && !e.access).sort((a, b) => b.at - a.at)[0]
+  return { access, limitedUntil: parkedUntil > at ? parkedUntil : undefined, signedIn: !!viewer, failing: failed?.error, repos: repos.length, nextMs: due.length ? Math.max(0, Math.min(...due)) : undefined }
+}
+
+const LIST_MAX = 20
+
+async function trackCommand($: EngineInterface, args: string): Promise<string> {
+  const arg = args.trim()
+  if (!arg) {
+    // The newest LIST_MAX, each on one line: a long session would scroll the command away.
+    const refs = [...seen.values()].reverse().slice(0, LIST_MAX)
+    if (!refs.length) return 'no PR references in this session yet: /pullywog track #1234'
+    // Claude Code puts `pullywog: ` before the first line: it stays short.
+    return ['newest first, /pullywog track one:', ...refs.map((r) => {
+      const title = entryOf(r)?.item?.title
+      return cutTo(`  ${r.label}${title ? `  ${title}` : ''}`, HELP_WIDTH)
+    })].join('\n')
+  }
+  const ref = parseRef(arg)
+  if (!ref) return `${arg} is no PR reference`
+  const repo = ref.repo ?? (await cwdRepoNow($))
+  if (!repo) return `${ref.label} names no repo, and this folder has none`
+  // With the band off nothing has loaded the list: a change before it loads would never be saved.
+  await loadTracked($)
+  track($, repo, ref.number)
+  want($, { repo, number: ref.number, label: '' })
+  return `tracking ${repo}#${ref.number}`
+}
+
+async function untrackCommand($: EngineInterface, args: string): Promise<string> {
+  const ref = parseRef(args)
+  const repo = ref ? ref.repo ?? (await cwdRepoNow($)) : null
+  if (!ref || !repo) return '/pullywog untrack owner/repo#1234'
+  await loadTracked($)
+  untrack($, keyFor(repo, ref.number))
+  return `stopped tracking ${repo}#${ref.number}`
+}
+
 // ---------- Drawing ----------
 
 export const register: Register = (on, options) => {
@@ -892,10 +1042,33 @@ export const register: Register = (on, options) => {
   const perRow = Math.max(1, Math.min(6, Math.round(Number(options.bandPerRow) || 3)))
   // One tracked list per repo (or folder) unless the setting says false.
   shareTracked = options.shareTracked !== false && String(options.shareTracked ?? 'true').toLowerCase() !== 'false'
+  on('session.start', async ($, e, next) => {
+    try { await $.command.register({ name: 'pullywog', description: 'pullywog: help, track a PR or issue in the band, or untrack it', argumentHint: 'help | track [#1234] | untrack #1234' }) } catch {}
+    return next(e)
+  })
+  // A command that throws would print the engine's error: say what failed as the command's output.
+  const answer = async (text: () => Promise<string>) => {
+    try {
+      return { text: await text(), isTextDisplayOnly: true as const }
+    } catch (err) {
+      return { text: `pullywog failed: ${String(err)}`, isTextDisplayOnly: true as const }
+    }
+  }
+  on('command.run', { command: 'pullywog' }, ($, e) => answer(async () => {
+    const p = parseCommand(e.args ?? '')
+    if (p.sub === 'track') return trackCommand($, p.rest)
+    if (p.sub === 'untrack') return untrackCommand($, p.rest)
+    if (p.sub === 'unknown') return unknownLine(p.word)
+    await syncClock($)
+    // NO_COLOR, or a surface without color: plain text.
+    return helpLines('claude', await pluginVersion($), githubState(), !e.presentation?.isColorless, false).join('\n')
+  }))
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const parsed = blocks(e.props.text)
     const refs = parsed.flatMap(blockRefs)
     if (!refs.length) return next(e)
+    // Bare numbers in a table column are no reference Pi would list: only written references count.
+    remember(e.requestId, parsed.flatMap((b) => (b.kind === 'markdown' ? [] : refsIn(blockText(b)))))
     for (const r of refs) want($, r)
 
     const { Box, Text, Markdown, Link } = $.ui.resolve(e)
@@ -1256,7 +1429,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const theirs = await next(e)
     if (!band) return theirs
-    loadTracked($)
+    void loadTracked($)
     rereadTracked($)
     if (!tracked.length || e.props.hasSurvey) return theirs
     for (const t of tracked) want($, { repo: t.repo, number: t.number, label: '' })

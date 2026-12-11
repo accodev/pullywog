@@ -742,3 +742,86 @@ export function linkFormats(item: Item) {
   const name = `${item.repo}#${item.number}`
   return { name, html: cfHtml(`<a href="${escapeHtml(item.url)}">${escapeHtml(name)}</a> ${escapeHtml(item.title)}`), text: `${name} ${item.title} ${item.url}` }
 }
+
+// ---------- /pullywog ----------
+
+// What /pullywog track and untrack take: a reference as findRefs reads it, or a bare number.
+export function parseRef(arg: string): Ref | null {
+  const f = findRefs(arg.trim())[0]
+  if (f) return f.number > 0 ? { repo: f.repo, number: f.number } : null
+  // GitHub numbers start at 1.
+  const n = /^#?0*([1-9]\d*)$/.exec(arg.trim())
+  return n ? { repo: null, number: Number(n[1]) } : null
+}
+
+// The soonest check of these repos, in ms from now; undefined when none is scheduled.
+export function nextCheck(sched: Map<string, Sched>, repos: string[], now: number): number | undefined {
+  const due = repos.flatMap((r) => {
+    const s = sched.get(r.toLowerCase())
+    return s && s.delay < Infinity ? [s.at + s.delay - now] : []
+  })
+  return due.length ? Math.max(0, Math.min(...due)) : undefined
+}
+
+// ---- shared help: begin ----
+// The text between these markers is the same in pi/prs.ts and claude/register.tsx, which cannot
+// import: pi/tests.ts checks that the two copies match.
+// What pullywog knows about GitHub, for the help's last line. `signedIn`: some query got an answer.
+// `failing`: why the last queries got none, when that is not access or a rate limit.
+type GithubState = { access?: 'no-gh' | 'signed-out'; limitedUntil?: number; signedIn: boolean; failing?: string; repos: number; nextMs?: number }
+
+// The widest help line: Claude Code's `  ⎿  ` gutter takes 5 of an 80-column terminal, Pi's 1.
+const HELP_WIDTH = 75
+const cutTo = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s)
+
+function githubLine(g: GithubState): string {
+  if (g.access === 'no-gh') return 'gh not installed: https://cli.github.com, then gh auth login'
+  if (g.access === 'signed-out') return 'signed out: run gh auth login'
+  if (g.limitedUntil) return `rate limited: retrying at ${new Date(g.limitedUntil).toTimeString().slice(0, 5)}`
+  if (!g.signedIn) return g.failing ? cutTo(`no answer from GitHub yet: ${g.failing.split('\n')[0]}`, HELP_WIDTH - 12) : 'not checked yet'
+  // An overdue check waits for a draw or the band's timer: no time to promise then.
+  const next = g.nextMs === undefined || g.nextMs <= 0 ? '' : ` · next check in ${Math.ceil(g.nextMs / 1000)} s`
+  return `signed in · ${g.repos} repo${g.repos === 1 ? '' : 's'}${next}`
+}
+
+// The /pullywog help, the same text in both agents with each host's own keys. Every line fits
+// HELP_WIDTH, so the transcript never wraps one in the middle of a column.
+// `named`: false where the host already prints the plugin's name before a command's output.
+function helpLines(host: 'claude' | 'pi', version: string | undefined, g: GithubState, color = true, named = true): string[] {
+  const p = (tone: Tone, s: string) => (color ? paint(tone, s) : s)
+  const row = (name: string, text: string) => `${name.padEnd(12)}${text}`
+  const claude = host === 'claude'
+  return [
+    [named ? 'pullywog' : '', version ?? ''].filter(Boolean).join(' ').concat(named || version ? ' · ' : '', 'GitHub PRs in the transcript'),
+    '',
+    row('references', '#1234, owner/repo#1234 or a GitHub link get a state dot'),
+    row('', claude ? 'hover: card · ctrl+click a link in the card: open it' : 'hover: card · ctrl+click a reference: open it'),
+    row('track', 'click a reference, or /pullywog track #1234 · untrack #1234'),
+    ...(claude ? [] : [row('', '/pullywog track alone: pick one of this session\'s references')]),
+    row('band', `${claude ? 'ctrl+x tab' : 'alt+a'}: focus · ↑ ↓ pick · esc back`),
+    row('', 'a approve (twice) · r request changes · f re-run failed'),
+    row('', "o open · c copy link · x remove · a and r: others' PRs"),
+    row('fold', claude ? '[-] above the band, or ctrl+x ctrl+a' : 'click [-] or [+] at the end of the top line'),
+    row('marks', `${p('open', '⬤')} open · ${p('draft', '⬤')} draft · ${p('merged', '⬤')} merged · ${p('closed', '⬤')} closed · ${p('dim', '○')} loading`),
+    row('', `${p('dim', 'x')} failed (${p('dim', '×')} in the band) · ${p('dim', '?')} gh not set up`),
+    row('', `${p('open', '⇡')} green: ready to merge · ${p('warn', '⇡')} yellow: optional checks fail`),
+    row('github', githubLine(g)),
+  ]
+}
+
+// `/pullywog <sub> <rest>`: the one command both agents register.
+type Sub = { sub: 'help' | 'track' | 'untrack'; rest: string } | { sub: 'unknown'; word: string }
+const SUBS = ['help', 'track', 'untrack'] as const
+const USAGE = '/pullywog help | track [#1234] | untrack #1234'
+function parseCommand(args: string): Sub {
+  const [word = '', ...rest] = args.trim().split(/\s+/)
+  const sub = word.toLowerCase()
+  if (!sub) return { sub: 'help', rest: '' }
+  return (SUBS as readonly string[]).includes(sub) ? { sub: sub as 'help' | 'track' | 'untrack', rest: rest.join(' ') } : { sub: 'unknown', word }
+}
+// One line: the help would push the mistake off a short screen.
+const unknownLine = (word: string) => `unknown: ${cutTo(word, 12)} · ${USAGE}`
+// ---- shared help: end ----
+export type { GithubState }
+export { HELP_WIDTH, SUBS, USAGE, githubLine, helpLines, parseCommand, unknownLine }
+export type { Sub }

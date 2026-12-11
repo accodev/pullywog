@@ -6,9 +6,18 @@ import { matchesKey, type Component, type TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, bandLines, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
+  BATCH, bandLines, helpLines, nextCheck, parseCommand, parseRef, SUBS, unknownLine, classifyAccess, duePolls, entryDelay, FAST_MS, githubClient, globalAccess, isDue, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, label, linkFormats, listName, pruned, query, refAt, runIds, sameList, savedItems, SLOW_MS, step, toAsk,
   withTracked, withoutTracked, type Band, type Entry, type Hit, type Ref, type SavedList, type Sched, type Style, type Tracked,
 } from './prs.ts'
+
+// The published version, beside this file in the package; none when it cannot be read.
+const version = (() => {
+  try {
+    return String((JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown }).version ?? '') || undefined
+  } catch {
+    return undefined
+  }
+})()
 
 // Another session may change a shared list: the band reads the file again this often.
 const SHARED_READ_MS = 5_000
@@ -83,7 +92,7 @@ export default function pullywog(pi: ExtensionAPI) {
   const cache = new Map<string, Entry>()
   const queue = new Map<string, Set<number>>()
   let flushQueued = false
-  // References in this session's replies, newest last, for /track's completions.
+  // References in this session's replies, newest last, for /pullywog track's completions and picker.
   const seen = new Map<string, Ref>()
   // Keys the transcript asked for before GitHub answered: the replies holding them draw again once it has.
   const asked = new Set<string>()
@@ -262,13 +271,18 @@ export default function pullywog(pi: ExtensionAPI) {
     redraw()
   }
 
-  async function track(r: Ref) {
+  // The tracked PR, or null when a bare number has no repo to belong to.
+  async function track(r: Ref): Promise<Tracked | null> {
     const repo = r.repo ?? (await askRepo())
-    if (!repo) return ctx?.ui.notify(`${label(r)} names no repo, and this folder has none`, 'warning')
+    if (!repo) {
+      ctx?.ui.notify(`${label(r)} names no repo, and this folder has none`, 'warning')
+      return null
+    }
     const t = { repo, number: r.number }
     selected = keyFor(repo, r.number)
     change((items) => withTracked(items, t))
     want(t)
+    return t
   }
 
   // ---------- Actions on the selected PR ----------
@@ -432,44 +446,64 @@ export default function pullywog(pi: ExtensionAPI) {
 
   pi.on('message_end', (e) => remember(textOf(e.message)))
 
-  const parseRef = (arg: string): Ref | null => {
-    const f = findRefs(arg.trim())[0]
-    if (f) return { repo: f.repo, number: f.number }
-    const n = /^\d+$/.exec(arg.trim())
-    return n ? { repo: null, number: Number(n[0]) } : null
-  }
   const completions = (prefix: string, refs: Ref[]) =>
     refs.map((r) => {
       const item = lookup(r)?.item
       return { value: label(r), label: label(r), description: item?.title }
     }).filter((c) => c.value.toLowerCase().includes(prefix.trim().replace(/^#/, '').toLowerCase()))
 
-  pi.registerCommand('track', {
-    description: 'Track a PR or issue in the band above the editor: #1234, owner/repo#1234 or a GitHub URL',
-    getArgumentCompletions: (prefix) => completions(prefix, [...seen.values()].reverse()),
-    handler: async (args, c) => {
-      ctx = c
-      let ref = parseRef(args)
-      if (!ref && !args.trim()) {
-        const options = [...seen.keys()].reverse()
-        if (!options.length) return c.ui.notify('no PR references in this session yet: /track #1234', 'info')
-        const pick = await c.ui.select('Track which?', options)
-        ref = pick ? seen.get(pick) ?? null : null
-      }
-      if (!ref) return args.trim() ? c.ui.notify(`${args.trim()} is no PR reference`, 'warning') : undefined
-      await track(ref)
-    },
-  })
+  async function trackSub(args: string, c: ExtensionContext) {
+    let ref = parseRef(args)
+    if (!ref && !args.trim()) {
+      const options = [...seen.keys()].reverse()
+      if (!options.length) return c.ui.notify('no PR references in this session yet: /pullywog track #1234', 'info')
+      const pick = await c.ui.select('Track which?', options)
+      ref = pick ? seen.get(pick) ?? null : null
+    }
+    if (!ref) return args.trim() ? c.ui.notify(`${args.trim()} is no PR reference`, 'warning') : undefined
+    // A click tracks silently, as in Claude Code: the command says what it did, as Claude Code's does.
+    const t = await track(ref)
+    if (t) c.ui.notify(`tracking ${t.repo}#${t.number}`, 'info')
+  }
 
-  pi.registerCommand('untrack', {
-    description: 'Stop tracking a PR or issue',
-    getArgumentCompletions: (prefix) => completions(prefix, tracked.map((t) => ({ repo: t.repo, number: t.number }))),
+  async function untrackSub(args: string, c: ExtensionContext) {
+    const ref = parseRef(args)
+    const repo = ref ? ref.repo ?? (await askRepo()) : null
+    if (!ref || !repo) return c.ui.notify('/pullywog untrack owner/repo#1234', 'info')
+    change((items) => withoutTracked(items, keyFor(repo, ref.number)))
+    c.ui.notify(`stopped tracking ${repo}#${ref.number}`, 'info')
+  }
+
+  function showHelp(c: ExtensionContext) {
+    // The repos the band polls or a reply named: the ones whose checks the help counts.
+    const repos = [...new Set([...tracked.map((t) => t.repo), ...[...seen.values()].flatMap((r) => repoOf(r) ?? [])].map((r) => r.toLowerCase()))]
+    const failed = [...cache.values()].filter((e) => e.error && !e.access).sort((a, b) => b.at - a.at)[0]
+    // Only the band's timer asks on its own: a repo seen only in the transcript waits for a draw.
+    const polled = [...new Set(tracked.map((t) => t.repo.toLowerCase()))]
+    const lines = helpLines('pi', version, {
+      access, limitedUntil: graphql.parkedUntil() || undefined, signedIn: !!viewer, failing: failed?.error, repos: repos.length, nextMs: nextCheck(sched, polled, Date.now()),
+    })
+    c.ui.notify(lines.join('\n'), 'info')
+  }
+
+  pi.registerCommand('pullywog', {
+    description: 'pullywog: help, track a PR or issue in the band, or untrack it',
+    // The subcommand first; after `track ` the session's references, after `untrack ` the tracked ones.
+    getArgumentCompletions: (prefix) => {
+      const space = prefix.search(/\s/)
+      if (space < 0) return SUBS.filter((s) => s.startsWith(prefix.toLowerCase())).map((s) => ({ value: s === 'help' ? s : `${s} `, label: s }))
+      const sub = prefix.slice(0, space).toLowerCase()
+      const rest = prefix.slice(space).trimStart()
+      const refs = sub === 'track' ? [...seen.values()].reverse() : sub === 'untrack' ? tracked.map((t) => ({ repo: t.repo, number: t.number })) : []
+      return completions(rest, refs).map((c) => ({ ...c, value: `${sub} ${c.value}` }))
+    },
     handler: async (args, c) => {
       ctx = c
-      const ref = parseRef(args)
-      const repo = ref ? ref.repo ?? (await askRepo()) : null
-      if (!ref || !repo) return c.ui.notify('/untrack owner/repo#1234', 'info')
-      change((items) => withoutTracked(items, keyFor(repo, ref.number)))
+      const p = parseCommand(args)
+      if (p.sub === 'track') return trackSub(p.rest, c)
+      if (p.sub === 'untrack') return untrackSub(p.rest, c)
+      if (p.sub === 'unknown') return c.ui.notify(unknownLine(p.word), 'warning')
+      showHelp(c)
     },
   })
 
