@@ -641,7 +641,7 @@ test('a ⇡ on your own PR: green when ready, yellow when unstable; a red ⇞ on
   expect(one).toMatch(/… ⇡ *$/)
   // The ⇡'s color and weight on chip n, or undefined when it has none.
   const markOf = async (n: number) => {
-    const walk = (d: unknown): [unknown, unknown] | undefined => {
+    const walk = (d: unknown): [unknown, unknown, unknown] | undefined => {
       if (!d || typeof d !== 'object') return undefined
       const e = d as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
       if (e.type === 'Text' && [' ⇡', ' ⇞'].includes((e.children ?? []).join(''))) return [(e.children ?? []).join('').trim(), e.props?.color, e.props?.bold]
@@ -883,6 +883,78 @@ test('your own PR that cannot merge yet is asked every 5 s with no backoff, unti
   expect(await at(10_000)).toBe(38)
 })
 
+test('your own tracked PR with a yellow ⇡ can merge: it backs off from 10 s like any busy PR', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  const unstable = { ...PR, author: { login: 'me' }, reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'UNSTABLE', statusCheckRollup: null }
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: unstable } } }))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  await clock.settle()
+  await clock.settle()
+  const start = asked
+  const at = async (ms: number) => (await clock.advance(ms), await clock.settle(), asked - start)
+  expect(await at(5_000)).toBe(0)
+  expect(await at(5_000)).toBe(1)
+  expect(await at(10_000)).toBe(1)
+  expect(await at(10_000)).toBe(2)
+})
+
+test('your own PR that only shows in a reply keeps the old tiers: 5 s is for tracked PRs', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  const blocked = { ...PR, author: { login: 'me' }, reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED', statusCheckRollup: null }
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: blocked } } }))
+  })
+  const reply = (n: number) => ({ ...message('See [#1319](https://github.com/acme/pos-api/pull/1319).'), requestId: `req-${n}` })
+  await $.ui.mount(reply(0))
+  await clock.settle()
+  await clock.settle()
+  const start = asked
+  // A render asks for its references each time it draws.
+  let draws = 0
+  const at = async (ms: number) => (await clock.advance(ms), await $.ui.mount(reply(++draws)), await clock.settle(), asked - start)
+  expect(await at(5_000)).toBe(0)
+  expect(await at(5_000)).toBe(1)
+})
+
+test('a GitHub quota below 1000 points drops your 5 s PR to 10 s with its backoff, and 5 s comes back when it recovers', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  let remaining = 999
+  const blocked = { ...PR, author: { login: 'me' }, reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED', statusCheckRollup: null }
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    const resetAt = new Date(Date.now() + 3_600_000).toISOString()
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, rateLimit: { remaining, resetAt }, repository: { n1319: blocked } } }))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  await clock.settle()
+  await clock.settle()
+  const start = asked
+  const at = async (ms: number) => (await clock.advance(ms), await clock.settle(), asked - start)
+  expect(await at(5_000)).toBe(0)
+  expect(await at(5_000)).toBe(1)
+  // Nothing changed: the wait doubles to 20 s.
+  expect(await at(10_000)).toBe(1)
+  remaining = 4000
+  expect(await at(10_000)).toBe(2)
+  expect(await at(5_000)).toBe(3)
+  expect(await at(5_000)).toBe(4)
+})
+
 test('a null with no NOT_FOUND is a failure that retries, not a number GitHub does not know', async ($, on) => {
   const clock = mock.clock(on)
   let first = true
@@ -1053,7 +1125,7 @@ test('a draw every few seconds does not send a settled PR before its own 5 minut
     const calm = { ...PR, number: 1400, url: 'https://github.com/acme/pos-api/pull/1400', reviewDecision: 'APPROVED', mergeStateStatus: 'CLEAN', statusCheckRollup: null }
     return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: busy, n1400: calm } } }))
   })
-  // The band only keeps the clock in step; the draws below drive every ask.
+  // Nothing tracked: the draws below drive every ask.
   tracking(on, [])
   await $.ui.mount(bandEvent)
   await $.ui.mount(message('See [#1319](https://github.com/acme/pos-api/pull/1319) and [#1400](https://github.com/acme/pos-api/pull/1400).'))
