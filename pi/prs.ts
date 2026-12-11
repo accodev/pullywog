@@ -47,9 +47,13 @@ export const ERROR_TTL_MS = 10_000
 // minutes. Each fetch costs a request against the user's rate limit.
 export const FAST_MS = 10_000
 export const SLOW_MS = 300_000
+// The viewer's own open PR that cannot merge yet waits on a review, a check or a conflict: the
+// user wants to merge it the moment it can, so it skips the backoff. About 720 requests an hour
+// for each repo holding one.
+export const MINE_MS = 5_000
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined): number {
+export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, who = ''): number {
   if (!e) return 0
   // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
   if (e.access) return SLOW_MS
@@ -58,13 +62,14 @@ export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access
   const i = e.item
   if (!i) return 0
   if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
+  if (i.kind === 'pr' && i.state === 'OPEN' && who && i.author === who && mergeHint(i, who) !== 'ready') return MINE_MS
   const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
   // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
   if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
+export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], viewer = '') => Math.min(Infinity, ...entries.map((e) => entryDelay(e, viewer)))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
@@ -77,12 +82,12 @@ const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | unde
 }
 export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => entries.map(printOne).join(' ')
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
-export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number): Sched {
+export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number, viewer = ''): Sched {
   if (failed) {
     const errors = (prev?.errors ?? 0) + 1
     return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
   }
-  const base = pollDelay(entries)
+  const base = pollDelay(entries, viewer)
   const print = printOf(entries)
   const same = base === FAST_MS && !!prev && !prev.errors && prev.print === print
   return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
@@ -96,13 +101,13 @@ export const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= 
 // cannot read yet) waits only on itself: its repo's schedule may never come round, as a merged PR
 // makes it Infinity. A failure keeps its repo's backoff, or a timeout would be asked every 10 s.
 const waiting = (e: Entry, s: Sched | undefined) => !e.item && !e.missing && !s?.errors
-export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number): number[] {
+export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number, viewer = ''): number[] {
   const hit = entries.find(([n]) => n === number)?.[1]
   if (hit?.loading) return []
   if (!hit || force) return [number]
-  if (waiting(hit, s) ? now - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, now)) return []
+  if (waiting(hit, s) ? now - hit.at < entryDelay(hit, viewer) : entryDelay(hit, viewer) === Infinity || !isDue(s, now)) return []
   // A render asks for its numbers every second: a known one still goes only when its own delay has passed.
-  return entries.filter(([, e]) => !e.loading && entryDelay(e) < Infinity && now - e.at >= entryDelay(e)).map(([n]) => n)
+  return entries.filter(([, e]) => !e.loading && entryDelay(e, viewer) < Infinity && now - e.at >= entryDelay(e, viewer)).map(([n]) => n)
 }
 
 // The cached answers of one repo, by number, for the schedule and for asking the whole repo at once.
@@ -112,7 +117,7 @@ export function repoEntries(cache: Map<string, Entry>, repo: string): [number, E
 }
 
 // The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
-export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number): { repo: string; numbers: number[] }[] {
+export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number, viewer = ''): { repo: string; numbers: number[] }[] {
   const byRepo = new Map<string, Tracked[]>()
   for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
   const due: { repo: string; numbers: number[] }[] = []
@@ -120,7 +125,7 @@ export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefi
     // Each number waits for its own delay too: a busy PR does not drag a settled one along.
     const live = list.filter((t) => {
       const e = lookup(t)
-      return entryDelay(e) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e))
+      return entryDelay(e, viewer) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e, viewer))
     })
     const s = sched.get(repo.toLowerCase())
     if (!live.length || !(isDue(s, now) || live.some((t) => !lookup(t) || waiting(lookup(t)!, s)))) continue

@@ -4,7 +4,7 @@ import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
   DOT, paint, bandLines, bottomLine, cfHtml, chip, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
+  HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, MINE_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -433,6 +433,29 @@ test('a busy repo that does not change backs off to 5 min; a change brings it ba
   for (let i = 0; i < 7; i++) errs.push((e = nextSched(e, waiting, true, i)).delay)
   assert.deepEqual(errs, [ERROR_TTL_MS, 2 * ERROR_TTL_MS, 4 * ERROR_TTL_MS, 8 * ERROR_TTL_MS, 16 * ERROR_TTL_MS, SLOW_MS, SLOW_MS])
   assert.equal(nextSched(e, waiting, false, 9).delay, FAST_MS)
+})
+
+test('your own PR that cannot merge yet is asked every 5 s with no backoff; someone else\'s backs off; ready leaves the tier', () => {
+  const at = { at: 0, loading: false }
+  const own = (over: Partial<Item>) => [{ ...at, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', ...over }) }]
+  let s: Sched | undefined
+  // 30 minutes of unchanged answers.
+  for (let i = 0; i < 360; i++) assert.equal((s = nextSched(s, own({}), false, i * MINE_MS, 'me')).delay, MINE_MS)
+  for (const m of ['DIRTY', 'UNSTABLE', 'UNKNOWN', 'BEHIND']) assert.equal(entryDelay(own({ mergeState: m })[0], 'me'), MINE_MS)
+  const theirs: number[] = []
+  let t: Sched | undefined
+  for (let i = 0; i < 7; i++) theirs.push((t = nextSched(t, own({ author: 'other' }), false, i, 'me')).delay)
+  assert.deepEqual(theirs, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS, 8 * FAST_MS, 16 * FAST_MS, SLOW_MS, SLOW_MS])
+  // Unknown viewer, a draft, a ready or a merged PR: the old tiers.
+  assert.equal(nextSched(undefined, own({}), false, 0).delay, FAST_MS)
+  assert.equal(entryDelay(own({ state: 'DRAFT' })[0], 'me'), FAST_MS)
+  assert.equal(nextSched(s, own({ review: 'APPROVED', mergeState: 'CLEAN' }), false, 0, 'me').delay, SLOW_MS)
+  assert.equal(entryDelay(own({ state: 'MERGED' })[0], 'me'), Infinity)
+  // The repo goes on its turn only; a settled neighbour waits for its own 5 minutes.
+  const entries: [number, Entry][] = [[1, own({})[0]!], [2, { ...at, item: item({ number: 2 }) }]]
+  const sched: Sched = { at: 0, delay: MINE_MS, print: '', errors: 0 }
+  assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS - 1, 'me'), [])
+  assert.deepEqual(toAsk(entries, 1, false, sched, MINE_MS, 'me'), [1])
 })
 
 test('a push, a review or a comment that changes no count still counts as a change', () => {

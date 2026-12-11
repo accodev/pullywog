@@ -857,6 +857,32 @@ test('a busy repo that does not change backs off to 5 min, and the transcript as
   expect(await at(10_000)).toBe(5)
 })
 
+test('your own PR that cannot merge yet is asked every 5 s with no backoff, until it is ready', async ($, on) => {
+  const clock = mock.clock(on)
+  let asked = 0
+  let status = 'BLOCKED'
+  const mine = () => ({ ...PR, author: { login: 'me' }, reviewDecision: status === 'CLEAN' ? 'APPROVED' : 'REVIEW_REQUIRED', mergeStateStatus: status, statusCheckRollup: null })
+  on('process.run', ($, e) => {
+    if (e.argv[1] === 'repo') return ok('acme/pos-api\n')
+    if (e.argv[1] === 'auth') return failed('not logged in')
+    asked++
+    return ok(JSON.stringify({ data: { viewer: { login: 'me' }, repository: { n1319: mine() } } }))
+  })
+  tracking(on, [1319])
+  await $.ui.mount(bandEvent)
+  await clock.settle()
+  await clock.settle()
+  const start = asked
+  const at = async (ms: number) => (await clock.advance(ms), await clock.settle(), asked - start)
+  // Three minutes of REVIEW_REQUIRED that never changes: one ask every 5 s, no doubling.
+  for (let i = 1; i <= 36; i++) expect(await at(5_000)).toBe(i)
+  // Approved and CLEAN: ready, so it falls to the settled rate.
+  status = 'CLEAN'
+  expect(await at(5_000)).toBe(37)
+  expect(await at(290_000)).toBe(37)
+  expect(await at(10_000)).toBe(38)
+})
+
 test('a null with no NOT_FOUND is a failure that retries, not a number GitHub does not know', async ($, on) => {
   const clock = mock.clock(on)
   let first = true

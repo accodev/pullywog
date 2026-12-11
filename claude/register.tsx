@@ -47,9 +47,13 @@ const ERROR_TTL_MS = 10_000
 // minutes. Each fetch costs a request against the user's rate limit.
 const FAST_MS = 10_000
 const SLOW_MS = 300_000
+// The viewer's own open PR that cannot merge yet waits on a review, a check or a conflict: the
+// user wants to merge it the moment it can, so it skips the backoff. About 720 requests an hour
+// for each repo holding one.
+const MINE_MS = 5_000
 
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined): number {
+function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, who = viewer): number {
   if (!e) return 0
   // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
   if (e.access) return SLOW_MS
@@ -58,13 +62,14 @@ function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | un
   const i = e.item
   if (!i) return 0
   if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
+  if (i.kind === 'pr' && i.state === 'OPEN' && who && i.author === who && mergeHint(i, who) !== 'ready') return MINE_MS
   const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
   // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
   if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-const pollDelay = (entries: (Entry | undefined)[]) => Math.min(Infinity, ...entries.map(entryDelay))
+const pollDelay = (entries: (Entry | undefined)[], who = viewer) => Math.min(Infinity, ...entries.map((e) => entryDelay(e, who)))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
@@ -237,9 +242,10 @@ function loadTracked($: EngineInterface): Promise<void> {
     if (shareTracked) $.clock.every(SHARED_READ_MS, () => { listReadAt = 0; rereadTracked($) })
     // want runs only when the band draws, and an idle session draws nothing: without a timer its
     // chips keep a stale answer, such as the UNKNOWN GitHub gives before it has worked out whether
-    // a PR can merge. The timer ticks at the fast rate and asks only the repos whose turn has come.
+    // a PR can merge. The timer ticks at the busiest rate and asks only the repos whose turn has come.
     try {
-      $.clock.every(FAST_MS, async () => {
+      // MINE_MS: the busiest tier. A tick that finds no repo due sends nothing.
+      $.clock.every(MINE_MS, async () => {
         await syncClock($)
         for (const d of duePolls(tracked, now())) d.numbers.forEach((number) => want($, { repo: d.repo, number, label: '' }))
         // Bare references wait for the folder's repo, which gh could not name while it was missing.
