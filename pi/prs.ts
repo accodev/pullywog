@@ -770,10 +770,11 @@ export function cfHtml(fragment: string) {
   return header(startHtml, endHtml, startFragment, endFragment) + pre + fragment + post
 }
 
-// `acme/shop#58` as a link, then the title: what a chat shows when it takes rich text.
+// The title as the link, then `acme/shop#58`: what a chat shows when it takes rich text. The plain
+// text names no repo on its first line, since the URL on the second names it.
 export function linkFormats(item: Item) {
   const name = `${item.repo}#${item.number}`
-  return { name, html: cfHtml(`<a href="${escapeHtml(item.url)}">${escapeHtml(name)}</a> ${escapeHtml(item.title)}`), text: `${name} ${item.title} ${item.url}` }
+  return { name, html: cfHtml(`<a href="${escapeHtml(item.url)}">${escapeHtml(item.title)}</a> ${escapeHtml(name)}`), text: `${item.title} (#${item.number})\n${item.url}` }
 }
 
 // ---------- /pullywog ----------
