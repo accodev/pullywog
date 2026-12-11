@@ -106,6 +106,32 @@ try {
   await sleep(1000)
   await checkBand(term, checks, x, y)
   await checkTable(term, checks)
+  // /pullywog prints the help with the live GitHub line; its subcommands track and untrack.
+  await term.send('/pullywog')
+  await sleep(500)
+  term.write('\r')
+  checks['/pullywog help'] = await term.wait(t => /pullywog: \d+\.\d+\.\d+ · GitHub PRs in the transcript/.test(t) && t.includes('ctrl+x tab: focus') && t.includes('a approve (twice) · r request changes · f re-run failed') && /github +signed in · \d+ repos?( · next check in \d+ s)? *$/m.test(t), 30, 'help')
+  term.dump('help')
+  // Each mark in its state's palette color: green open, gray draft, magenta merged, red closed.
+  const marks = term.find('marks       ⬤')
+  const fgs = marks ? [12, 21, 31, 42].map((dx) => term.cell(marks[0] - 1 + dx, marks[1] - 1).fg) : []
+  checks['/pullywog marks in state colors'] = fgs.join() === 'p2,p8,p5,p1'
+  await term.send('/pullywog track')
+  await sleep(500)
+  term.write('\r')
+  checks['/pullywog track lists references'] = await term.wait(t => t.includes('newest first, /pullywog track one:'), 30, 'track-list')
+  await term.send('/pullywog trak')
+  await sleep(500)
+  term.write('\r')
+  checks['/pullywog with a bad subcommand'] = await term.wait(t => t.includes('unknown: trak · /pullywog help | track [#1234] | untrack #1234'), 30, 'unknown')
+  await term.send(`/pullywog track #${B}`)
+  await sleep(500)
+  term.write('\r')
+  checks['/pullywog track #N'] = await term.wait(t => t.includes(`tracking ${REPO}#${B}`) && t.includes('tracked prs'), 30, 'track')
+  await term.send(`/pullywog untrack #${B}`)
+  await sleep(500)
+  term.write('\r')
+  checks['/pullywog untrack #N'] = await term.wait(t => t.includes(`stopped tracking ${REPO}#${B}`), 30, 'untrack')
 } finally {
   await term.stop()
 }
