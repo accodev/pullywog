@@ -1,10 +1,10 @@
 # AGENTS.md
 
-pullywog (named pr-cards before 0.8.0) is a Claude Code mod and a Pi extension. It draws GitHub pull request references in the transcript as chips, with a hover card per PR, and keeps tracked PRs in a band above the prompt. The design and open questions are in `docs/handover.md`.
+pullywog (named pr-cards before 0.8.0) is a Claude Code mod and a Pi extension. It draws GitHub pull request references in the transcript as chips, with a hover card per PR. Since 4.0.0 the band of tracked PRs above the prompt is its own mod, lilypad (`../lilypad`, `accodev/lilypad`): a plain click on a reference hands it to lilypad, through `$.state` in Claude Code (`types/contract.d.ts`) and `pi.events` in Pi (`pullywog:track`). The design and open questions are in `docs/handover.md`.
 
 ## Feature parity: the first rule
 
-pullywog does the same in every agent it supports: Claude Code (`claude/`) and Pi (`pi/`). A change to what it shows or does lands in both in the same PR, with tests in each. A PR that changes one agent alone does not merge. A host that cannot do a feature at all is the only exception, and the PR names the missing host API. Pi 1.6.0 has no mouse hook inside the transcript: `pi/pointer.ts` reads the mouse reports from stdin instead, so the hover card and the click that tracks a reference work in both.
+pullywog does the same in every agent it supports: Claude Code (`claude/`) and Pi (`pi/`). A change to what it shows or does lands in both in the same PR, with tests in each. A PR that changes one agent alone does not merge. A host that cannot do a feature at all is the only exception, and the PR names the missing host API. Pi 1.6.0 has no mouse hook inside the transcript: `pi/pointer.ts` reads the mouse reports from stdin instead, so the hover card and the click that hands a reference to lilypad work in both.
 
 ## Check
 
@@ -24,8 +24,8 @@ CI runs both on the Claude Code build in `.github/tools/test/package.json` (2.1.
 
 ## Pi
 
-- `pi/index.ts` is the Pi extension, loaded through `pi.extensions` in `package.json`. It draws the band with `ctx.ui.setWidget` above the editor, the dots with `pi.registerMarkdownTransformer`, and takes the keyboard with `ctx.ui.custom` on `Alt+A`.
-- `pi/prs.ts` holds what needs no Pi host: finding references, the query, the tracked list and the band's lines. `pi/card.ts` draws the hover card. Both run under `node --test` as they are.
+- `pi/index.ts` is the Pi extension, loaded through `pi.extensions` in `package.json`. It draws the dots with `pi.registerMarkdownTransformer`. An empty `ctx.ui.setWidget` gives it the TUI the pointer reader needs.
+- `pi/prs.ts` holds what needs no Pi host: finding references, the query and the help. `pi/card.ts` draws the hover card. Both run under `node --test` as they are.
 - `pi/pointer.ts` reads SGR mouse reports from `process.stdin` beside Pi's own reader, because Pi's fullscreen mode takes them before `onTerminalInput`. It finds the reference under the pointer in `TuiAltScreen.getScreenLines()` and shows the card with `tui.showOverlay({ nonCapturing: true })`. References in replies stay text, not links: Pi opens a link on any click.
 - Pi tests live in `pi/tests.ts`. A `*.test.ts` name would make `claude plugin test` run them with the Claude Code test kit. Parsers of model text (`findRefs`, `decorate`) also get fast-check property tests there.
 - Check with `npm ci`, `npm run typecheck:pi` and `npm run test:pi`. CI runs them after the Claude Code steps.

@@ -19,36 +19,28 @@ pullywog asks the model to write references that way: a short note in the contex
 
 Hover a reference to open its card. The card shows the state, title, author, size, checks, reviews and open threads, and Ctrl+click opens any link in it.
 
-The details come from one GraphQL query per repo, sent straight to GitHub with the token `gh auth token --hostname github.com` gives (kept in memory only), or through `gh api graphql` when there is no token. pullywog checks a repo every 10 seconds while a PR's checks run, its mergeability is unknown or a review is requested; each check that finds nothing changed doubles the wait, up to 5 minutes, and a change brings it back to 10 seconds. Your own tracked PR that cannot merge yet (conflicts, blocked, behind) keeps its repo at every 5 seconds with no backoff, so an approval or a resolved conflict shows as soon as GitHub has it. Once it can merge, it leaves that rate. That costs about 720 API points an hour for each repo holding such a PR, per session. When fewer than 1000 points of your hourly GitHub quota are left, it drops back to 10 seconds and backs off like any busy PR, until the quota recovers. Settled PRs are checked every 5 minutes, and a merged PR is not checked again. Failed checks back off the same way. When GitHub reports a rate limit, pullywog sends nothing until the time GitHub gives (a minute when it gives none) and shows when it will try again.
+The details come from one GraphQL query per repo, sent straight to GitHub with the token `gh auth token --hostname github.com` gives (kept in memory only), or through `gh api graphql` when there is no token. pullywog asks again when a reply draws: every 10 seconds at most while a PR's checks run, its mergeability is unknown or a review is requested, with each answer that finds nothing changed doubling the wait up to 5 minutes; every 5 minutes once settled; never again once merged. Failed checks back off the same way. When GitHub reports a rate limit, pullywog sends nothing until the time GitHub gives (a minute when it gives none) and shows when it will try again.
 
-## Tracking PRs
+## Tracking PRs: lilypad
 
-A plain click on a reference tracks it in a band above the prompt, between two dotted lines. The top line counts the tracked PRs and the ones that need you. The band lists them in this order:
+pullywog 4.0.0 moved the band of tracked PRs to its own mod, [lilypad](https://github.com/accodev/lilypad): the PRs you follow above the prompt, with keys to approve, re-run failed checks, open or copy them, and a mark when your own PR can merge.
 
-- need you: your review is asked for, or your own PR fails its checks or got changes requested
-- waiting: open, with nothing for you to do yet
-- done: merged or closed
+With both installed, a plain click on a reference tracks it in lilypad's band. Without lilypad a click does nothing, and Ctrl+click still opens GitHub.
 
-Each chip shows the state dot, the number and the title. A mark after the title of your own open PR: a green ⇡ when GitHub reports it ready to merge, a yellow ⇡ when it can be merged but some checks fail, a red ⇞ when it has merge conflicts with its base. The bottom line shows the selected PR's author, age and checks, and its keys; it stays one row, so selecting a PR never moves the prompt.
+For the band, install lilypad. In Claude Code:
 
-Sessions in the same GitHub repo share one list, worktrees included.
+```sh
+claude plugin marketplace add accodev/lilypad
+claude plugin install lilypad@lilypad
+```
 
-![The tracked PRs, with the keys for the selected one](https://raw.githubusercontent.com/accodev/pullywog/screenshots/band.png)
+In Pi:
 
-To act on a PR, move to the band with its focus key, pick a chip with ↑ ↓, and press one of these keys:
+```sh
+pi install npm:@accodev/lilypad
+```
 
-| Key | Effect |
-|---|---|
-| `a` | Approves the PR. Press it twice: the first press arms it. |
-| `r` | Opens the PR to request changes, which need a comment. |
-| `f` | Re-runs the failed checks. |
-| `o` | Opens the PR or issue on GitHub. |
-| `c` | Copies the link as rich text for chats such as Teams. |
-| `x` | Stops tracking it. |
-
-In Claude Code the focus key is Ctrl+X, then Tab, unless `abovePrompt:focus` is bound to another key in `~/.claude/keybindings.json`. In Pi it is Alt+A. Esc goes back to the prompt.
-
-In Claude Code the band folds with Claude Code's own `[-]` above it, or Ctrl+X Ctrl+A. In Pi a click on `[-]` or `[+]` at the end of the top dotted line folds and unfolds it.
+The two mods ask GitHub each on its own. 4.0.0 drops the tracked lists pullywog kept: track them again in lilypad.
 
 ## The card
 
@@ -84,28 +76,19 @@ pi install npm:@accodev/pullywog
 
 Run `/reload` to load it. In Pi's fullscreen mode it works as in Claude Code.
 
-Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots still show, and `/pullywog track` and `Alt+A` replace the clicks.
+Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots still show, but cards do not open.
 
 ## Commands
 
-Both agents have one command, `/pullywog`, with these subcommands:
+Both agents have one command, `/pullywog` or `/pullywog help`. It shows what the dots mean, and whether pullywog can read GitHub: signed in, signed out, gh missing or rate limited.
 
-| Command | Effect |
-|---|---|
-| `/pullywog` or `/pullywog help` | Shows what the dots and keys mean, and whether pullywog can read GitHub: signed in, signed out, gh missing or rate limited, and when it checks next. |
-| `/pullywog track #1234` | Tracks a PR or issue: `#1234`, `owner/repo#1234` or a GitHub link. A bare `#1234` is in the session folder's repo. With no reference it lists this session's references; Pi lets you pick one. |
-| `/pullywog untrack #1234` | Stops tracking it. |
-
-Before 2.0.0 these were `/track` and `/untrack`.
+`/pullywog track` and `/pullywog untrack` went with the band to lilypad, as `/lilypad track` and `/lilypad untrack`. Before 2.0.0 they were `/track` and `/untrack`.
 
 ## Settings
 
 | Option | Default | Effect |
 |---|---|---|
 | `cardStyle` | `card` | `card` or `github`, as shown above. |
-| `trackedBand` | `true` | Shows the band of tracked PRs. |
-| `bandPerRow` | `3` | Tracked PRs in a row of the band, 1 to 6. |
-| `shareTracked` | `true` | One list per repo. Off, each session keeps its own. |
 
 In Claude Code, set them in `/plugin`, or from the shell:
 
