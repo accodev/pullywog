@@ -1,7 +1,7 @@
 {
   "name": "@accodev/pullywog",
-  "version": "3.1.0",
-  "description": "GitHub pull request tracking for Claude Code and Pi.",
+  "version": "4.0.0",
+  "description": "GitHub pull request chips and hover cards for Claude Code and Pi.",
   "license": "MIT",
   "type": "module",
   "repository": "github:accodev/pullywog",
