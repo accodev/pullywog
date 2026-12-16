@@ -3,14 +3,12 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
-  DOT, paint, bandLines, bottomLine, cfHtml, chip, linkFormats, columnsFor, mergeHint, decorate, findRefs, groupOf, keyFor, keysFor, listName, plainCells, pruned, query, refAt, sameList, step, toItem,
-  HELP_WIDTH, USAGE, NOBODY, mineOf, quotaLow, QUOTA_FLOOR, type Mine, type Quota, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, nextCheck, parseRef, withTracked, withoutTracked, readGh, TRACKED_TTL_MS, ERROR_TTL_MS, FAST_MS, MINE_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, duePolls, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Band, type Entry, type Item, type Raw, type Style, type Tracked, toAsk, MAX_PARK_MS,
+  DOT, paint, decorate, findRefs, keyFor, plainCells, query, refAt, toItem, HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, readGh, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Entry, type Item, type Raw, toAsk, MAX_PARK_MS,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
-const style: Style = { mark: (s) => s, bold: (s) => s }
 const item = (over: Partial<Item> = {}): Item => ({
   kind: 'pr', number: 1319, repo: 'acme/pos-api', title: 'Fix the till rounding', url: 'https://github.com/acme/pos-api/pull/1319',
   state: 'OPEN', author: 'lgreen', when: 'opened 2 days ago', created: new Date(Date.now() - 2 * 86_400_000).toISOString(), checks: { ok: 3, failed: 1, pending: 0, total: 4 },
@@ -197,193 +195,6 @@ test('reads a PR: draft state, check counts, failing runs and requested reviewer
   assert.equal(toItem('a/b', { __typename: 'Issue', number: 1, title: 't', url: 'u', state: 'CLOSED', stateReason: 'NOT_PLANNED' }).state, 'NOT_PLANNED')
 })
 
-test('groups: needs you, waiting, done', () => {
-  assert.equal(groupOf(item({ requested: ['me'] }), 'me'), 0)
-  assert.equal(groupOf(item({ author: 'me' }), 'me'), 0) // its checks fail
-  assert.equal(groupOf(item({ author: 'me', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }), 'me'), 1)
-  assert.equal(groupOf(item(), 'me'), 1)
-  assert.equal(groupOf(item({ state: 'MERGED' }), 'me'), 2)
-  assert.equal(groupOf(undefined, 'me'), 1)
-})
-
-test('a chip is the marker, dot, number and title, nothing more; loading and failed ones keep their glyph', () => {
-  const c = chip({ repo: 'acme/pos-api', number: 1319 }, entry(item()), true, style)
-  assert.equal(plain(c.text), `▎⬤ #1319 ${item().title}`)
-  assert.equal(c.cells, plain(c.text).length)
-  assert.equal(plain(chip({ repo: 'a/b', number: 1 }, entry(item()), false, style, 6).text), ' ⬤ #1 Fix t…')
-  assert.equal(plain(chip({ repo: 'a/b', number: 4 }, { at: 0, loading: false, error: 'boom' }, false, style).text), ' × #4')
-  assert.equal(plain(chip({ repo: 'a/b', number: 5 }, { at: 0, loading: true }, false, style).text), ' ○ #5')
-})
-
-test('each column is as wide as its longest chip and a gap of 3; titles are cut to fit the row', () => {
-  assert.deepEqual(columnsFor([[{ cells: 20, title: 10 }, { cells: 12, title: 4 }], [{ cells: 25, title: 15 }]], 100), { widths: [28, 12], title: 15 })
-  const tight = columnsFor([[{ cells: 40, title: 30 }, { cells: 40, title: 30 }]], 60)
-  assert.ok(tight.widths.reduce((n, w) => n + w, 0) <= 60)
-  assert.equal(columnsFor([[{ cells: 40, title: 30 }]], 5).title, 8)
-})
-
-test('a ⇡ on the viewer\'s own PR: green ready, yellow unstable, none once merged; it survives a cut title', () => {
-  const pr = { __typename: 'PullRequest', number: 7, title: 't', url: 'u', state: 'OPEN', author: { login: 'me' } } as Raw
-  assert.equal(toItem('a/b', { ...pr, mergeStateStatus: 'UNSTABLE' }).mergeState, 'UNSTABLE')
-  assert.equal(toItem('a/b', { ...pr, mergeStateStatus: null }).mergeState, undefined)
-  const hint = (over: Partial<Item>, viewer = 'me') => mergeHint(item({ author: 'me', ...over }), viewer)
-  assert.equal(hint({ mergeState: 'CLEAN' }), 'ready')
-  assert.equal(hint({ mergeState: 'HAS_HOOKS' }), 'ready')
-  assert.equal(hint({ mergeState: 'UNSTABLE' }), 'unstable')
-  assert.equal(hint({ state: 'MERGED', mergeState: 'UNKNOWN' }), undefined)
-  assert.equal(hint({ mergeState: 'DIRTY' }), 'conflicts')
-  assert.equal(hint({ mergeState: 'DIRTY' }, 'someone'), undefined)
-  assert.equal(hint({ mergeState: 'DIRTY' }, ''), undefined)
-  assert.equal(hint({ state: 'MERGED', mergeState: 'DIRTY' }), undefined)
-  for (const m of ['BLOCKED', 'BEHIND', 'UNKNOWN', undefined]) assert.equal(hint({ mergeState: m }), undefined)
-  assert.equal(hint({ state: 'DRAFT', mergeState: 'UNSTABLE' }), undefined)
-  assert.equal(hint({ state: 'CLOSED', mergeState: 'CLEAN' }), undefined)
-  assert.equal(hint({ kind: 'issue', mergeState: 'CLEAN' }), undefined)
-  assert.equal(hint({ mergeState: 'UNSTABLE' }, 'someone'), undefined)
-  assert.equal(hint({ state: 'MERGED' }, 'someone'), undefined)
-  assert.equal(hint({ mergeState: 'CLEAN' }, ''), undefined)
-  const mark = (over: Partial<Item>) => chip({ repo: 'a/b', number: 1 }, entry(item({ author: 'me', ...over })), false, style, Infinity, 'me').text
-  assert.match(mark({ mergeState: 'UNSTABLE' }), /\x1b\[33m ⇡\x1b\[39m/)
-  assert.doesNotMatch(mark({ state: 'MERGED' }), /⇡/)
-  assert.match(mark({ mergeState: 'DIRTY' }), /\x1b\[31m ⇞\x1b\[39m/)
-  assert.equal(plain(chip({ repo: 'a/b', number: 1 }, entry(item({ author: 'me', mergeState: 'DIRTY' })), false, style, 6, 'me').text), ' ⬤ #1 Fix t… ⇞')
-  assert.doesNotMatch(chip({ repo: 'a/b', number: 1 }, entry(item({ author: 'me', mergeState: 'DIRTY' })), false, style, Infinity, 'other').text, /⇞/)
-  const mine = item({ author: 'me', mergeState: 'CLEAN' })
-  const c = chip({ repo: 'a/b', number: 61 }, entry(mine), true, style, Infinity, 'me')
-  assert.equal(plain(c.text), `▎⬤ #61 ${mine.title} ⇡`)
-  assert.equal(c.cells, plain(c.text).length)
-  assert.match(c.text, /\x1b\[32m ⇡\x1b\[39m/)
-  assert.equal(plain(chip({ repo: 'a/b', number: 61 }, entry(mine), false, style, 6, 'me').text), ' ⬤ #61 Fix t… ⇡')
-  assert.equal(plain(chip({ repo: 'a/b', number: 61 }, entry(mine), false, style, Infinity, 'other').text), ` ⬤ #61 ${mine.title}`)
-  // In the band: the ⇡ counts in the columns, and no line passes the width.
-  const own = (n: number) => item({ number: n, author: 'me', mergeState: 'CLEAN', title: 'A rather long title for this pull request' })
-  const many = [1, 2, 3, 4, 5].map((number) => ({ repo: 'a/b', number }))
-  for (const w of [30, 60, 80, 120]) {
-    const { lines } = bandLines({ tracked: many, lookup: (t) => entry(own(t.number)), viewer: 'me', selected: null, armed: null, folded: false, perRow: 3, focused: false }, w, style)
-    for (const l of lines) assert.ok(plain(l).length <= w, `${plain(l).length} at ${w}`)
-    assert.ok(lines.slice(2, -1).every((l) => plain(l).trimEnd().endsWith('⇡')))
-  }
-})
-
-test('the band never draws wider than the terminal', () => {
-  const cells = (b: Band, w: number) => bandLines(b, w, style).lines.map((l) => plain(l).length)
-  const mine = { ...band(), viewer: 'someone' }
-  for (const w of [20, 30, 40, 80, 120]) {
-    for (const over of [{}, { perRow: 6 }, { selected: keyFor('acme/pos-api', 1319) }, { selected: keyFor('acme/pos-api', 1319), focused: true, armed: keyFor('acme/pos-api', 1319) }]) {
-      for (const n of cells({ ...mine, ...over }, w)) assert.ok(n <= w, `${n} cells at width ${w}`)
-    }
-  }
-  // Six to a row do not fit 80 columns: fewer go on a row, titles keep 8 cells.
-  const many = [1, 2, 3, 4, 5, 6].map((number) => ({ repo: 'a/b', number }))
-  const six = bandLines(band({ perRow: 6, tracked: many, lookup: (t) => entry(item({ number: t.number })) }), 80, style).lines.map(plain)
-  assert.ok(six.length > 4)
-  for (const l of six) assert.ok(l.length <= 80)
-  // At 80 columns, a selected PR keeps its ways out; armed at 120, the long label fits on the row.
-  const at80 = plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), focused: true, viewer: 'x' }), 78, style))
-  assert.equal(at80.length, 78)
-  assert.match(at80, / · x: remove · esc: back ┈*$/)
-  assert.doesNotMatch(at80, /c: copy link/)
-  const armed = plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319), focused: true, armed: keyFor('acme/pos-api', 1319), viewer: 'x' }), 120, style).lines.at(-1)!)
-  assert.equal(armed.length, 120)
-  assert.match(armed, /a: press again to approve/)
-  assert.match(armed, /esc: back/)
-})
-
-const tracked: Tracked[] = [{ repo: 'acme/pos-api', number: 1319 }, { repo: 'acme/pos-api', number: 1400 }, { repo: 'acme/pos-api', number: 1500 }]
-const items: Record<number, Item> = {
-  1319: item(),
-  1400: item({ number: 1400, requested: ['me'] }),
-  1500: item({ number: 1500, state: 'MERGED' }),
-}
-const band = (over: Partial<Band> = {}): Band => ({
-  tracked, lookup: (t) => entry(items[t.number]!), viewer: 'me', selected: null, armed: null, folded: false, perRow: 3, focused: false, ...over,
-})
-
-test('the band: the dotted top line with the count and [-], the chips one cell in, a bare bottom line', () => {
-  const { lines, hits } = bandLines(band(), 120, style)
-  const shown = lines.map(plain)
-  assert.equal(shown[0], '')
-  assert.match(shown[1]!, /^  ┈┈ tracked prs · 3 · 1 need you ┈+ \[-]$/)
-  assert.equal(shown[1]!.length, 120)
-  assert.match(lines[1]!, /\x1b\[33m · 1 need you\x1b\[39m/)
-  assert.equal(shown.length, 4)
-  assert.ok(shown[2]!.startsWith('  ⬤ #1400 '))
-  assert.equal(shown[3], `  ${'┈'.repeat(118)}`)
-  assert.deepEqual(hits.map((h) => h.target), ['bar', keyFor('acme/pos-api', 1400), keyFor('acme/pos-api', 1319), keyFor('acme/pos-api', 1500)])
-  // Tight columns: each is its longest chip and a gap of 3.
-  const w = ` ⬤ #1400 ${item().title}`.length + 3
-  assert.deepEqual(hits[1], { row: 2, from: 1, to: 1 + w, target: keyFor('acme/pos-api', 1400) })
-  assert.equal(shown[2]!.indexOf('⬤ #1319'), 1 + w + 1)
-  const none = bandLines(band({ lookup: (t) => entry(items[t.number]!.number === 1400 ? item({ number: 1400 }) : items[t.number]!) }), 120, style)
-  assert.match(plain(none.lines[1]!), /^  ┈┈ tracked prs · 3 ┈+ \[-]$/)
-})
-
-test('folded, the band is the top line with [+]; selecting changes only the bottom line', () => {
-  const folded = bandLines(band({ folded: true }), 120, style).lines.map(plain)
-  assert.equal(folded.length, 2)
-  assert.match(folded[1]!, /\[\+]$/)
-  const before = bandLines(band(), 120, style).lines
-  const after = bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 120, style).lines
-  assert.equal(after.length, before.length)
-  assert.equal(plain(after.at(-1)!).length, 120)
-  const bottom = plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 140, style).lines.at(-1)!)
-  assert.match(bottom, /^  ┈┈ #1319 lgreen · 2d · ✗ 1 of 4 checks failed · a: approve · r: request changes · f: re-run failed · o: open · c: copy link · x: remove ┈+$/)
-  assert.match(plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319), focused: true }), 150, style).lines.at(-1)!), / · x: remove · esc: back ┈+$/)
-  assert.match(plain(bandLines(band({ selected: keyFor('acme/pos-api', 1319) }), 120, style).lines[2]!), /▎⬤ #1319/)
-  // Too narrow for it all: the checks shorten to a count in their color, then the author and age go.
-  const narrow = bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 121, style)
-  assert.equal(plain(narrow).length, 121)
-  assert.match(plain(narrow), /^┈┈ #1319 lgreen · 2d · ✗ 1\/4 · a: approve .* x: remove ┈+$/)
-  assert.match(narrow, /\x1b\[31m✗ 1\/4\x1b\[39m/)
-  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 112, style)), /^┈┈ #1319 lg… · ✗ 1\/4 · a: approve/)
-  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319) }), 106, style)), /^┈┈ #1319 ✗ 1\/4 · a: approve/)
-  const keys = keysFor(band({ selected: keyFor('acme/pos-api', 1319), focused: true }))
-  assert.deepEqual(keys, ['a approve', 'r request changes', 'f re-run failed', 'o open', 'c copy link', 'x remove', 'esc back'])
-  assert.deepEqual(keysFor(band({ selected: keyFor('acme/pos-api', 1319), armed: keyFor('acme/pos-api', 1319) }))[0], 'a press again to approve')
-})
-
-test('the bottom line words the checks: passed, running, or nothing', () => {
-  const one = (checks?: Item['checks']) => plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), lookup: () => entry(item({ checks })) }), 140, style))
-  assert.match(one({ ok: 2, failed: 0, pending: 0, total: 2 }), /lgreen · 2d · ✓ checks passed · a: approve/)
-  assert.match(one({ ok: 1, failed: 0, pending: 1, total: 2 }), /2d · ◌ checks running · a: /)
-  assert.match(one(undefined), /lgreen · 2d · a: approve/)
-  assert.match(plain(bottomLine(band({ selected: keyFor('acme/pos-api', 1319), lookup: () => ({ at: 0, loading: true }) }), 60, style)), /^┈┈ #1319 · x: remove ┈+$/)
-})
-
-test('arrows step through the chips in the order the band draws them', () => {
-  const b = band()
-  assert.equal(step(b, 1), keyFor('acme/pos-api', 1400))
-  assert.equal(step({ ...b, selected: keyFor('acme/pos-api', 1400) }, 1), keyFor('acme/pos-api', 1319))
-  assert.equal(step({ ...b, selected: keyFor('acme/pos-api', 1500) }, 1), keyFor('acme/pos-api', 1500))
-  assert.equal(step({ ...b, tracked: [] }, 1), null)
-})
-
-test('one list per repo, per folder outside git, or per session with sharing off; idle lists go', () => {
-  assert.equal(listName(true, 's1', 'acme/pos-api', 'C:/x'), 'repo.acme/pos-api')
-  assert.equal(listName(true, 's1', null, 'C:/x'), 'dir.C:/x')
-  assert.equal(listName(false, 's1', 'acme/pos-api', 'C:/x'), 'session.s1')
-  const now = Date.now()
-  const lists = { a: { at: now, items: [] }, b: { at: now - TRACKED_TTL_MS - 1, items: [] }, c: { at: 0, items: [] } }
-  assert.deepEqual(Object.keys(pruned(lists, 'c', now)), ['a', 'c'])
-})
-
-test('a change applies to the list as stored, so another session\'s removal stays removed', () => {
-  // This session still holds 1319, which another session removed: tracking 1500 keeps it removed.
-  const stored = [{ repo: 'acme/pos-api', number: 1400 }]
-  assert.deepEqual(withTracked(stored, { repo: 'acme/pos-api', number: 1500 }).map((t) => t.number), [1400, 1500])
-  assert.deepEqual(withTracked(stored, { repo: 'ACME/pos-api', number: 1400 }), stored)
-  assert.deepEqual(withoutTracked(tracked, keyFor('acme/pos-api', 1400)).map((t) => t.number), [1319, 1500])
-  assert.equal(sameList(tracked, [...tracked]), true)
-})
-
-test('CF_HTML offsets count UTF-8 bytes', () => {
-  const html = cfHtml('<a href="u">ä</a>')
-  const at = (name: string) => Number(new RegExp(`${name}:(\\d+)`).exec(html)![1])
-  const bytes = Buffer.from(html, 'utf8')
-  assert.equal(bytes.subarray(at('StartFragment'), at('EndFragment')).toString('utf8'), '<a href="u">ä</a>')
-  assert.equal(at('EndHTML'), bytes.length)
-})
-
 test('names a GitHub error page from gh\'s stderr, never the JSON parse error', () => {
   const page = '<html>\r\n<head><title>502 Bad Gateway</title></head></html>'
   assert.deepEqual(readGh(page, 'gh: HTTP 502\n', 1), { error: 'GitHub sent no data (gh: HTTP 502)' })
@@ -401,20 +212,20 @@ test('a known answer waits for its repo\'s turn; an unknown repo is due at once'
 test('pollDelay: 10 s while a PR is busy, 5 min once settled, never for a merged one', () => {
   const at = { at: 0, loading: false }
   const e = (over: Partial<Item>) => ({ ...at, item: item({ checks: { ok: 1, failed: 0, pending: 0, total: 1 }, review: 'APPROVED', mergeState: 'CLEAN', ...over }) })
-  assert.equal(entryDelay(e({}), NOBODY), SLOW_MS)
-  assert.equal(entryDelay(e({ checks: { ok: 1, failed: 0, pending: 1, total: 2 } }), NOBODY), FAST_MS)
-  assert.equal(entryDelay(e({ mergeState: 'UNKNOWN' }), NOBODY), FAST_MS)
-  assert.equal(entryDelay(e({ mergeState: undefined }), NOBODY), SLOW_MS)
-  assert.equal(entryDelay(e({ review: 'REVIEW_REQUIRED' }), NOBODY), FAST_MS)
-  assert.equal(entryDelay(e({ state: 'DRAFT', mergeState: 'UNKNOWN' }), NOBODY), FAST_MS)
-  assert.equal(entryDelay(e({ state: 'MERGED', mergeState: 'UNKNOWN' }), NOBODY), Infinity)
-  assert.equal(entryDelay(e({ state: 'CLOSED', mergeState: 'UNKNOWN' }), NOBODY), SLOW_MS)
-  assert.equal(entryDelay(e({ kind: 'issue', review: 'REVIEW_REQUIRED' }), NOBODY), SLOW_MS)
-  assert.equal(entryDelay({ ...at, error: 'x' }, NOBODY), ERROR_TTL_MS)
-  assert.equal(entryDelay({ ...at, missing: true }, NOBODY), Infinity)
-  assert.equal(pollDelay([e({}), e({ mergeState: 'UNKNOWN' }), e({ state: 'MERGED' })], NOBODY), FAST_MS)
-  assert.equal(pollDelay([e({}), e({ state: 'MERGED' })], NOBODY), SLOW_MS)
-  assert.equal(pollDelay([e({ state: 'MERGED' })], NOBODY), Infinity)
+  assert.equal(entryDelay(e({})), SLOW_MS)
+  assert.equal(entryDelay(e({ checks: { ok: 1, failed: 0, pending: 1, total: 2 } })), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: 'UNKNOWN' })), FAST_MS)
+  assert.equal(entryDelay(e({ mergeState: undefined })), SLOW_MS)
+  assert.equal(entryDelay(e({ review: 'REVIEW_REQUIRED' })), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'DRAFT', mergeState: 'UNKNOWN' })), FAST_MS)
+  assert.equal(entryDelay(e({ state: 'MERGED', mergeState: 'UNKNOWN' })), Infinity)
+  assert.equal(entryDelay(e({ state: 'CLOSED', mergeState: 'UNKNOWN' })), SLOW_MS)
+  assert.equal(entryDelay(e({ kind: 'issue', review: 'REVIEW_REQUIRED' })), SLOW_MS)
+  assert.equal(entryDelay({ ...at, error: 'x' }), ERROR_TTL_MS)
+  assert.equal(entryDelay({ ...at, missing: true }), Infinity)
+  assert.equal(pollDelay([e({}), e({ mergeState: 'UNKNOWN' }), e({ state: 'MERGED' })]), FAST_MS)
+  assert.equal(pollDelay([e({}), e({ state: 'MERGED' })]), SLOW_MS)
+  assert.equal(pollDelay([e({ state: 'MERGED' })]), Infinity)
 })
 
 test('a busy repo that does not change backs off to 5 min; a change brings it back to 10 s; errors back off too', () => {
@@ -422,105 +233,24 @@ test('a busy repo that does not change backs off to 5 min; a change brings it ba
   const waiting = [{ ...at, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 1, total: 2 } }) }]
   const delays: number[] = []
   let s: Sched | undefined
-  for (let i = 0; i < 7; i++) delays.push((s = nextSched(s, waiting, false, i, NOBODY)).delay)
+  for (let i = 0; i < 7; i++) delays.push((s = nextSched(s, waiting, false, i)).delay)
   assert.deepEqual(delays, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS, 8 * FAST_MS, 16 * FAST_MS, SLOW_MS, SLOW_MS])
   const moved = [{ ...at, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 2, failed: 0, pending: 0, total: 2 } }) }]
-  assert.equal(nextSched(s, moved, false, 8, NOBODY).delay, FAST_MS)
+  assert.equal(nextSched(s, moved, false, 8).delay, FAST_MS)
   const settled = [{ ...at, item: item({ review: 'APPROVED', mergeState: 'CLEAN', checks: { ok: 2, failed: 0, pending: 0, total: 2 } }) }]
-  assert.equal(nextSched(s, settled, false, 8, NOBODY).delay, SLOW_MS)
+  assert.equal(nextSched(s, settled, false, 8).delay, SLOW_MS)
   const errs: number[] = []
-  let e: Sched | undefined = nextSched(undefined, waiting, false, 0, NOBODY)
-  for (let i = 0; i < 7; i++) errs.push((e = nextSched(e, waiting, true, i, NOBODY)).delay)
+  let e: Sched | undefined = nextSched(undefined, waiting, false, 0)
+  for (let i = 0; i < 7; i++) errs.push((e = nextSched(e, waiting, true, i)).delay)
   assert.deepEqual(errs, [ERROR_TTL_MS, 2 * ERROR_TTL_MS, 4 * ERROR_TTL_MS, 8 * ERROR_TTL_MS, 16 * ERROR_TTL_MS, SLOW_MS, SLOW_MS])
-  assert.equal(nextSched(e, waiting, false, 9, NOBODY).delay, FAST_MS)
-})
-
-// The viewer's PRs #1319 and #2 tracked in the band, with plenty of quota left.
-const TRACKED: Tracked[] = [{ repo: 'acme/pos-api', number: 1319 }, { repo: 'acme/pos-api', number: 2 }]
-const ME: Mine = mineOf('me', TRACKED, { remaining: 4000, resetAt: 3_600_000 }, 0)
-
-test('your own tracked PR that cannot merge yet is asked every 5 s with no backoff; a ready or yellow one leaves the tier', () => {
-  const at = { at: 0, loading: false }
-  const own = (over: Partial<Item>) => [{ ...at, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', ...over }) }]
-  let s: Sched | undefined
-  // 30 minutes of unchanged answers.
-  for (let i = 0; i < 360; i++) assert.equal((s = nextSched(s, own({}), false, i * MINE_MS, ME)).delay, MINE_MS)
-  for (const m of ['DIRTY', 'BLOCKED', 'UNKNOWN', 'BEHIND']) assert.equal(entryDelay(own({ mergeState: m })[0], ME), MINE_MS)
-  // UNSTABLE draws a yellow ⇡: it can merge, so it goes back to the busy tier.
-  assert.equal(entryDelay(own({ mergeState: 'UNSTABLE' })[0], ME), FAST_MS)
-  // Unknown viewer, a draft, a ready or a merged PR: the old tiers.
-  assert.equal(nextSched(undefined, own({}), false, 0, NOBODY).delay, FAST_MS)
-  assert.equal(entryDelay(own({ state: 'DRAFT' })[0], ME), FAST_MS)
-  assert.equal(nextSched(s, own({ review: 'APPROVED', mergeState: 'CLEAN' }), false, 0, ME).delay, SLOW_MS)
-  assert.equal(entryDelay(own({ state: 'MERGED' })[0], ME), Infinity)
-  // The repo goes on its turn only; a settled neighbour waits for its own 5 minutes.
-  const entries: [number, Entry][] = [[1319, own({})[0]!], [2, { ...at, item: item({ number: 2 }) }]]
-  const sched: Sched = { at: 0, delay: MINE_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(entries, 1319, false, sched, MINE_MS - 1, ME), [])
-  assert.deepEqual(toAsk(entries, 1319, false, sched, MINE_MS, ME), [1319])
-})
-
-test('someone else\'s PR backs off when it is alone in its repo', () => {
-  const theirs: number[] = []
-  let t: Sched | undefined
-  const other = [{ at: 0, loading: false, item: item({ author: 'other', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED' }) }]
-  for (let i = 0; i < 7; i++) theirs.push((t = nextSched(t, other, false, i, ME)).delay)
-  assert.deepEqual(theirs, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS, 8 * FAST_MS, 16 * FAST_MS, SLOW_MS, SLOW_MS])
-})
-
-test('a repo with your 5 s PR next to someone else\'s goes every 5 s, but asks theirs only when its own delay has passed', () => {
-  const at = { at: 0, loading: false }
-  const mine = { ...at, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED' }) }
-  const theirs = { ...at, item: item({ number: 2, author: 'other', review: 'APPROVED', mergeState: 'CLEAN', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }
-  const entries: [number, Entry][] = [[1319, mine], [2, theirs]]
-  const s = nextSched(undefined, [mine, theirs], false, 0, ME)
-  assert.equal(s.delay, MINE_MS)
-  assert.deepEqual(toAsk(entries, 2, false, s, MINE_MS, ME), [1319])
-  assert.deepEqual(toAsk(entries, 2, false, s, SLOW_MS, ME), [1319, 2])
-  const lookup = (t: Tracked) => entries.find(([n]) => n === t.number)?.[1]
-  assert.deepEqual(duePolls(TRACKED, lookup, new Map([['acme/pos-api', s]]), MINE_MS, ME), [{ repo: 'acme/pos-api', numbers: [1319] }])
-})
-
-test('only tracked references get 5 s: your PR that only shows in a reply keeps the old tiers', () => {
-  const own = { at: 0, loading: false, item: item({ number: 77, author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }
-  assert.equal(entryDelay(own, ME), FAST_MS)
-  assert.equal(entryDelay(own, mineOf('me', [{ repo: 'ACME/pos-api', number: 77 }], undefined, 0)), MINE_MS)
-})
-
-test('a GitHub quota below 1000 points drops the 5 s tier to 10 s with its backoff, until it recovers or resets', () => {
-  const own = [{ at: 0, loading: false, item: item({ author: 'me', review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', checks: { ok: 1, failed: 0, pending: 0, total: 1 } }) }]
-  const low: Quota = { remaining: QUOTA_FLOOR - 1, resetAt: 3_600_000 }
-  assert.equal(quotaLow(low, 0), true)
-  assert.equal(quotaLow({ ...low, remaining: QUOTA_FLOOR }, 0), false)
-  assert.equal(quotaLow(low, 3_600_000), false)
-  assert.equal(quotaLow(undefined, 0), false)
-  const delays: number[] = []
-  let s: Sched | undefined
-  for (let i = 0; i < 3; i++) delays.push((s = nextSched(s, own, false, i, mineOf('me', TRACKED, low, i))).delay)
-  assert.deepEqual(delays, [FAST_MS, 2 * FAST_MS, 4 * FAST_MS])
-  assert.equal(nextSched(s, own, false, 3, mineOf('me', TRACKED, { ...low, remaining: 4000 }, 3)).delay, MINE_MS)
-  assert.equal(nextSched(s, own, false, 3_600_000, mineOf('me', TRACKED, low, 3_600_000)).delay, MINE_MS)
-})
-
-test('readAnswer reads the quota GitHub sends with each query', () => {
-  const stdout = JSON.stringify({ data: { viewer: { login: 'me' }, rateLimit: { remaining: 812, resetAt: '2026-01-01T01:00:00Z' }, repository: { n1: null } } })
-  assert.deepEqual(readAnswer('acme/pos-api', [1], { stdout, stderr: '', code: 0 }).quota, { remaining: 812, resetAt: Date.parse('2026-01-01T01:00:00Z') })
-  assert.ok(query('acme/pos-api', [1]).includes('rateLimit { remaining resetAt }'))
-})
-
-test('c copies the title and number, then the link; the rich text links the title, then names the repo', () => {
-  const pr = item({ repo: 'accodev/pullywog', number: 58, title: 'feat!: one /pullywog command with help, track & <untrack>', url: 'https://github.com/accodev/pullywog/pull/58' })
-  const { name, html, text } = linkFormats(pr)
-  assert.equal(name, 'accodev/pullywog#58')
-  assert.equal(text, 'feat!: one /pullywog command with help, track & <untrack> (#58)\nhttps://github.com/accodev/pullywog/pull/58')
-  assert.ok(html.includes('<!--StartFragment--><a href="https://github.com/accodev/pullywog/pull/58">feat!: one /pullywog command with help, track &amp; &lt;untrack&gt;</a> accodev/pullywog#58<!--EndFragment-->'))
+  assert.equal(nextSched(e, waiting, false, 9).delay, FAST_MS)
 })
 
 test('a push, a review or a comment that changes no count still counts as a change', () => {
   const waiting = (updated: string) => [{ at: 0, loading: false, item: item({ review: 'REVIEW_REQUIRED', mergeState: 'BLOCKED', updated }) }]
-  const s = nextSched(nextSched(undefined, waiting('2026-01-01T00:00:00Z'), false, 0, NOBODY), waiting('2026-01-01T00:00:00Z'), false, 1, NOBODY)
+  const s = nextSched(nextSched(undefined, waiting('2026-01-01T00:00:00Z'), false, 0), waiting('2026-01-01T00:00:00Z'), false, 1)
   assert.equal(s.delay, 2 * FAST_MS)
-  assert.equal(nextSched(s, waiting('2026-01-01T00:05:00Z'), false, 2, NOBODY).delay, FAST_MS)
+  assert.equal(nextSched(s, waiting('2026-01-01T00:05:00Z'), false, 2).delay, FAST_MS)
 })
 
 test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5 min have passed', () => {
@@ -531,17 +261,13 @@ test('a repo\'s turn asks the busy numbers and only the settled ones whose own 5
   ])
   const all = repoEntries(entries, 'acme/pos-api')
   const s: Sched = { at: 0, delay: FAST_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1, NOBODY), [])
-  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS, NOBODY), [1])
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS - 1), [])
+  assert.deepEqual(toAsk(all, 1, false, s, FAST_MS), [1])
   // A render that asks for the settled number does not send it before its own 5 min; a merged one never goes.
-  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS, NOBODY), [1])
-  assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS, NOBODY), [])
-  assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS, NOBODY), [1, 3])
-  assert.deepEqual(toAsk(all, 2, true, s, 0, NOBODY), [2])
-  const tracked = [1, 2, 3].map((number) => ({ repo: 'acme/pos-api', number }))
-  const sched = new Map([['acme/pos-api', s]])
-  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, FAST_MS, NOBODY), [{ repo: 'acme/pos-api', numbers: [1] }])
-  assert.deepEqual(duePolls(tracked, (t) => entries.get(keyFor(t.repo, t.number)), sched, SLOW_MS, NOBODY), [{ repo: 'acme/pos-api', numbers: [1, 3] }])
+  assert.deepEqual(toAsk(all, 3, false, s, FAST_MS), [1])
+  assert.deepEqual(toAsk(all, 2, false, s, SLOW_MS), [])
+  assert.deepEqual(toAsk(all, 1, false, s, SLOW_MS), [1, 3])
+  assert.deepEqual(toAsk(all, 2, true, s, 0), [2])
 })
 
 test('a reference first seen during a rate limit is asked after the reset, also in a repo that never polls', async () => {
@@ -550,7 +276,7 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   const sched = new Map<string, Sched>()
   // #1307 is merged: its repo's schedule never comes round again.
   cache.set(keyFor('acme/pos-api', 1307), { at: clock, loading: false, item: item({ number: 1307, state: 'MERGED' }) })
-  sched.set('acme/pos-api', nextSched(undefined, repoEntries(cache, 'acme/pos-api').map(([, e]) => e), false, clock, NOBODY))
+  sched.set('acme/pos-api', nextSched(undefined, repoEntries(cache, 'acme/pos-api').map(([, e]) => e), false, clock))
   assert.equal(sched.get('acme/pos-api')!.delay, Infinity)
   // Another repo runs into the rate limit, reset 120 s ahead.
   const limited = { status: 200, ok: true, text: '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}', headers: { 'x-ratelimit-reset': String(clock / 1000 + 120) } }
@@ -562,49 +288,19 @@ test('a reference first seen during a rate limit is asked after the reset, also 
   cache.set(keyFor('acme/pos-api', 1320), { at: clock, loading: false, error: rateMessage(parked) })
   clock += 120_000
   assert.equal(gql.parkedUntil(), 0)
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock, NOBODY), [1320])
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock, NOBODY), [])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), clock), [1320])
+  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1307, false, sched.get('acme/pos-api'), clock), [])
 })
 
 test('a number that never got an answer and keeps failing backs off with its repo', () => {
   const failing: [number, Entry][] = [[5, { at: 0, loading: false, error: 'timeout' }]]
   const s: Sched = { at: 0, delay: 160_000, print: '', errors: 5 }
-  assert.deepEqual(toAsk(failing, 5, false, s, 10_000, NOBODY), [])
-  assert.deepEqual(toAsk(failing, 5, false, s, 160_000, NOBODY), [5])
-  assert.deepEqual(duePolls([{ repo: 'acme/pos-api', number: 5 }], () => failing[0]![1], new Map([['acme/pos-api', s]]), 10_000, NOBODY), [])
+  assert.deepEqual(toAsk(failing, 5, false, s, 10_000), [])
+  assert.deepEqual(toAsk(failing, 5, false, s, 160_000), [5])
   // gh cannot read GitHub yet: no failure, so the gray ? is checked again after 5 min, not every 10 s.
   const unread: [number, Entry][] = [[5, { at: 0, loading: false, error: 'gh: not logged in' }]]
   const fine: Sched = { at: 0, delay: SLOW_MS, print: '', errors: 0 }
-  assert.deepEqual(toAsk(unread, 5, false, fine, ERROR_TTL_MS, NOBODY), [5])
-})
-
-test('the timer polls a tracked placeholder in a repo whose schedule never comes round', () => {
-  const cache = new Map<string, Entry>([
-    [keyFor('acme/pos-api', 1307), { at: 0, loading: false, item: item({ number: 1307, state: 'MERGED' }) }],
-    [keyFor('acme/pos-api', 1320), { at: 0, loading: false, error: rateMessage(120_000) }],
-  ])
-  const sched = new Map<string, Sched>([['acme/pos-api', { at: 0, delay: Infinity, print: '', errors: 0 }]])
-  const tracked = [1307, 1320].map((number) => ({ repo: 'acme/pos-api', number }))
-  const lookup = (t: Tracked) => cache.get(keyFor(t.repo, t.number))
-  assert.deepEqual(duePolls(tracked, lookup, sched, 5_000, NOBODY), [])
-  assert.deepEqual(duePolls(tracked, lookup, sched, 130_000, NOBODY), [{ repo: 'acme/pos-api', numbers: [1320] }])
-  assert.deepEqual(toAsk(repoEntries(cache, 'acme/pos-api'), 1320, false, sched.get('acme/pos-api'), 130_000, NOBODY), [1320])
-})
-
-test('duePolls asks the tracked repos whose turn has come, never a merged PR', () => {
-  const entries = new Map<string, Entry>([
-    ['busy#1', { at: 0, loading: false, item: item({ number: 1, mergeState: 'UNKNOWN' }) }],
-    ['busy#2', { at: 0, loading: false, item: item({ number: 2, state: 'MERGED' }) }],
-    ['calm#3', { at: 0, loading: false, item: item({ number: 3, checks: undefined, review: 'APPROVED', mergeState: 'CLEAN' }) }],
-    ['gone#4', { at: 0, loading: false, item: item({ number: 4, state: 'MERGED' }) }],
-  ])
-  const refs = [{ repo: 'busy', number: 1 }, { repo: 'busy', number: 2 }, { repo: 'calm', number: 3 }, { repo: 'gone', number: 4 }]
-  const lookup = (t: Tracked) => entries.get(`${t.repo}#${t.number}`)
-  const sched = new Map<string, Sched>([['busy', { at: 0, delay: FAST_MS, print: '', errors: 0 }], ['calm', { at: 0, delay: SLOW_MS, print: '', errors: 0 }]])
-  assert.deepEqual(duePolls(refs, lookup, sched, 5_000, NOBODY), [])
-  assert.deepEqual(duePolls(refs, lookup, sched, FAST_MS, NOBODY), [{ repo: 'busy', numbers: [1] }])
-  assert.deepEqual(duePolls(refs, lookup, sched, SLOW_MS, NOBODY).map((d) => d.repo), ['busy', 'calm'])
-  assert.deepEqual(repoEntries(entries, 'BUSY').map(([n]) => n), [1, 2])
+  assert.deepEqual(toAsk(unread, 5, false, fine, ERROR_TTL_MS), [5])
 })
 
 test('reads GitHub\'s rate limits: RATE_LIMITED, 403 and 429, retry-after and x-ratelimit-reset', () => {
@@ -794,30 +490,23 @@ test('the setup card says what to do, the same words in both agents', () => {
   assert.match(accessCard('no-gh', 'x').join(''), /\x1b\[94mgh \x1b\[39m\x1b\[94mauth /)
 })
 
-test('a gray ? marks a reference or chip GitHub cannot be read for, re-checked every 5 minutes', () => {
+test('a gray ? marks a reference GitHub cannot be read for, re-checked every 5 minutes', () => {
   const denied: Entry = { at: 0, loading: false, access: 'no-gh' }
   assert.equal(decorate('See a/b#7.', () => denied), `See ${paint('dim', '?')} ${paint('link', 'a/b#7')}.`)
   // The pointer finds it by its mark, so the setup card opens on hover.
   assert.deepEqual(refAt('See ? a/b#7.', 6), { repo: 'a/b', number: 7 })
   const kept: Entry = { at: 0, loading: false, access: 'no-repo', item: item({ number: 7 }) }
-  assert.match(plain(chip({ repo: 'a/b', number: 7 }, kept, false, style).text), /^ \? #7 Fix/)
-  assert.equal(plain(chip({ repo: 'a/b', number: 7 }, denied, false, style).text), ' ? #7')
-  assert.equal(entryDelay({ ...kept, item: item({ mergeState: 'UNKNOWN' }) }, NOBODY), SLOW_MS)
+  assert.equal(decorate('See a/b#7.', () => kept), `See ${paint('dim', '?')} ${paint('link', 'a/b#7')}.`)
+  assert.equal(entryDelay({ ...kept, item: item({ mergeState: 'UNKNOWN' }) }), SLOW_MS)
   // State 3 slows only its repo: another repo with a busy PR keeps its 10 s.
   const entries = new Map<string, Entry>([
     ['secret#1', { at: 0, loading: false, access: 'no-repo' }],
     ['ok#2', { at: 0, loading: false, item: item({ number: 2, mergeState: 'UNKNOWN' }) }],
   ])
   // After an answer each repo waits as long as its entries say: the unreadable one 5 minutes.
-  const sched = new Map<string, Sched>([['secret', nextSched(undefined, [entries.get('secret#1')], false, 0, NOBODY)], ['ok', nextSched(undefined, [entries.get('ok#2')], false, 0, NOBODY)]])
-  const refs = [{ repo: 'secret', number: 1 }, { repo: 'ok', number: 2 }]
-  const due = (now: number) => duePolls(refs, (t) => entries.get(`${t.repo}#${t.number}`), sched, now, NOBODY).map((d) => d.repo).sort()
-  assert.deepEqual(due(FAST_MS), ['ok'])
-  assert.deepEqual(due(SLOW_MS - 1), ['ok'])
-  assert.deepEqual(due(SLOW_MS), ['ok', 'secret'])
-  // A good answer replaces the entry, so the ? goes with it.
-  entries.set('secret#1', { at: SLOW_MS, loading: false, item: item({ number: 1 }) })
-  assert.match(plain(chip({ repo: 'secret', number: 1 }, entries.get('secret#1'), false, style).text), /^ ⬤ #1/)
+  const sched = new Map<string, Sched>([['secret', nextSched(undefined, [entries.get('secret#1')], false, 0)], ['ok', nextSched(undefined, [entries.get('ok#2')], false, 0)]])
+  assert.equal(sched.get('ok')!.delay, FAST_MS)
+  assert.equal(sched.get('secret')!.delay, SLOW_MS)
 })
 
 test('signing in later clears the signed-out state without a restart', async () => {
@@ -841,18 +530,6 @@ test('signing in later clears the signed-out state without a restart', async () 
   assert.equal(fetched, 1)
 })
 
-test('/pullywog track and untrack read #N, a bare N, owner/repo#N and a GitHub URL, and nothing else', () => {
-  assert.deepEqual(parseRef(' #1234 '), { repo: null, number: 1234 })
-  assert.deepEqual(parseRef('1234'), { repo: null, number: 1234 })
-  assert.deepEqual(parseRef('acme/shop#58'), { repo: 'acme/shop', number: 58 })
-  assert.deepEqual(parseRef('https://github.com/acme/pos-api/pull/1319'), { repo: 'acme/pos-api', number: 1319 })
-  assert.equal(parseRef('soon'), null)
-  assert.equal(parseRef(''), null)
-  assert.equal(parseRef('#0'), null)
-  assert.equal(parseRef('0'), null)
-  assert.equal(parseRef('acme/shop#0'), null)
-})
-
 test('the github line says each state: not checked, no gh, signed out, rate limited, signed in', () => {
   const at = new Date(2026, 0, 2, 14, 5).getTime()
   assert.equal(githubLine({ signedIn: false, repos: 0 }), 'not checked yet')
@@ -861,24 +538,13 @@ test('the github line says each state: not checked, no gh, signed out, rate limi
   assert.equal(githubLine({ limitedUntil: at, signedIn: true, repos: 2 }), 'rate limited: retrying at 14:05')
   assert.equal(githubLine({ signedIn: true, repos: 3, nextMs: 7_200 }), 'signed in · 3 repos · next check in 8 s')
   assert.equal(githubLine({ signedIn: true, repos: 1 }), 'signed in · 1 repo')
-  // An overdue check promises no time: it waits for a draw or the band's timer.
+  // An overdue check promises no time: it waits for a draw.
   assert.equal(githubLine({ signedIn: true, repos: 2, nextMs: 0 }), 'signed in · 2 repos')
   // Checks that fail for another reason than access say so, cut to the help's width.
   assert.equal(githubLine({ signedIn: false, failing: 'HTTP 502', repos: 1 }), 'no answer from GitHub yet: HTTP 502')
   const long = githubLine({ signedIn: false, failing: `GitHub sent no data (${'x'.repeat(100)})\nmore`, repos: 1 })
   assert.equal(long.length, HELP_WIDTH - 12)
   assert.ok(long.endsWith('…'))
-})
-
-test('the next check is the soonest of the counted repos, never a merged one\'s Infinity', () => {
-  const sched = new Map<string, Sched>([
-    ['acme/shop', { at: 1_000, delay: FAST_MS, print: '', errors: 0 }],
-    ['acme/pos-api', { at: 0, delay: SLOW_MS, print: '', errors: 0 }],
-    ['other/lib', { at: 0, delay: Infinity, print: '', errors: 0 }],
-  ])
-  assert.equal(nextCheck(sched, ['acme/shop', 'Acme/Pos-Api'], 3_000), 8_000)
-  assert.equal(nextCheck(sched, ['other/lib'], 3_000), undefined)
-  assert.equal(nextCheck(sched, ['acme/shop'], 60_000), 0)
 })
 
 test('/pullywog: each host\'s keys, colored marks, and every line within 80 columns in every state', () => {
@@ -903,18 +569,18 @@ test('/pullywog: each host\'s keys, colored marks, and every line within 80 colu
   }
   const pi = helpLines('pi', undefined, { signedIn: false, repos: 0 })
   assert.equal(pi[0], 'pullywog · GitHub PRs in the transcript')
-  assert.ok(pi.includes('band        alt+a: focus · ↑ ↓ pick · esc back'))
-  assert.ok(pi.includes('fold        click [-] or [+] at the end of the top line'))
-  assert.ok(pi.includes('track       click a reference, or /pullywog track #1234 · untrack #1234'))
-  assert.ok(pi.includes("            /pullywog track alone: pick one of this session's references"))
+  // The band moved to lilypad: a click hands the reference over, and the help says so.
+  assert.ok(pi.includes("track       click a reference: tracks it in lilypad's band"))
+  assert.ok(pi.includes('            (install lilypad for the band; without it a click does nothing)'))
+  assert.ok(pi.includes('            hover: card · ctrl+click a reference: open it'))
   const claude = helpLines('claude', undefined, { signedIn: false, repos: 0 }).map(plain)
-  assert.ok(claude.includes('band        ctrl+x tab: focus · ↑ ↓ pick · esc back'))
-  assert.ok(claude.includes('fold        [-] above the band, or ctrl+x ctrl+a'))
+  assert.ok(claude.includes('            hover: card · ctrl+click a link in the card: open it'))
+  for (const lines of [pi.map(plain), claude]) assert.ok(!lines.some((l) => /^(band|fold) |⇡|⇞/.test(l)), lines.join('\n'))
   // The dots in the states' colors, as the transcript's.
   const marks = pi.find((l) => l.startsWith('marks'))!
   assert.ok(marks.includes(`${paint('open', DOT)} open · ${paint('draft', DOT)} draft · ${paint('merged', DOT)} merged · ${paint('closed', DOT)} closed`))
-  // The failed mark as the transcript draws it, and the band's beside it.
-  assert.ok(claude.includes('            x failed (× in the band) · ? gh not set up'))
+  // The failed mark as the transcript draws it.
+  assert.ok(claude.includes('            x failed · ? gh not set up'))
   assert.deepEqual(helpLines('pi', undefined, { signedIn: false, repos: 0 }, false), pi.map(plain))
 })
 
@@ -922,12 +588,6 @@ test('the note to the model asks for references that name their repo, and names 
   assert.match(modelNote(null), /markdown link .*owner\/repo#1234.*a bare #1234 stays plain text\.$/)
   assert.ok(!modelNote(undefined).includes("This folder's"))
   assert.ok(modelNote('acme/shop').endsWith("This folder's GitHub repo is acme/shop."))
-})
-
-test('/pullywog track still takes a bare number for the folder\'s repo', () => {
-  assert.deepEqual(parseRef('#1234'), { repo: null, number: 1234 })
-  assert.deepEqual(parseRef('1234'), { repo: null, number: 1234 })
-  assert.deepEqual(parseRef('acme/shop#58'), { repo: 'acme/shop', number: 58 })
 })
 
 test('before_agent_start adds the note as its own section and keeps the others', async () => {
@@ -954,12 +614,12 @@ test('claude/register.tsx holds the same help text as pi/prs.ts', () => {
   assert.equal(block('../claude/register.tsx'), pi)
 })
 
-test('/pullywog reads its subcommand: none or help, track, untrack, anything else unknown', () => {
-  assert.deepEqual(parseCommand(''), { sub: 'help', rest: '' })
-  assert.deepEqual(parseCommand('  HELP '), { sub: 'help', rest: '' })
-  assert.deepEqual(parseCommand('track'), { sub: 'track', rest: '' })
-  assert.deepEqual(parseCommand('Track  acme/shop#58 '), { sub: 'track', rest: 'acme/shop#58' })
-  assert.deepEqual(parseCommand('untrack #12'), { sub: 'untrack', rest: '#12' })
+test('/pullywog reads its subcommand: none or help; track, untrack and anything else are unknown', () => {
+  assert.deepEqual(parseCommand(''), { sub: 'help' })
+  assert.deepEqual(parseCommand('  HELP '), { sub: 'help' })
+  // Tracking moved to lilypad.
+  assert.deepEqual(parseCommand('track #12'), { sub: 'unknown', word: 'track' })
+  assert.deepEqual(parseCommand('untrack #12'), { sub: 'unknown', word: 'untrack' })
   assert.deepEqual(parseCommand('#12'), { sub: 'unknown', word: '#12' })
   assert.equal(unknownLine('trak'), `unknown: trak · ${USAGE}`)
   assert.ok(unknownLine('x'.repeat(200)).length <= HELP_WIDTH)

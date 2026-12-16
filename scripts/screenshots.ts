@@ -1,5 +1,5 @@
 // Renders the README images into PNGs under the given directory. The scenes use pullywog's own
-// drawing code (pi/prs.ts and pi/card.ts, which draw the same chips, band and card in both agents)
+// drawing code (pi/prs.ts and pi/card.ts, which draw the same chips and card in both agents)
 // on fixed data, so the images change only when that code does. A headless Chromium takes the picture.
 //
 //   node --experimental-strip-types scripts/screenshots.ts <out-dir>
@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { bandLines, decorate, keyFor, type Checks, type Entry, type Item, type Style } from '../pi/prs.ts'
+import { decorate, type Checks, type Entry, type Item } from '../pi/prs.ts'
 import { cardLines } from '../pi/card.ts'
 
 type Layer = { row: number; col: number; lines: string[] }
@@ -125,10 +125,6 @@ const lookup = (r: { number: number }): Entry | undefined => (items[r.number] ? 
 const ESC = '\x1b'
 const dim = (s: string) => `${ESC}[90m${s}${ESC}[39m`
 const bold = (s: string) => `${ESC}[1m${s}${ESC}[22m`
-const style: Style = {
-  mark: (s) => `${ESC}[94m${s}${ESC}[39m`,
-  bold,
-}
 const head = [`${bold('❯')} what is left before the release?`, '', `${dim('●')} Three PRs are open against main:`, '']
 // Links, as the note asks the model to write them: a bare #58 would stay text.
 const reply = [
@@ -140,10 +136,6 @@ const reply = [
   '',
 ]
 
-type Band = Parameters<typeof bandLines>[0]
-const tracked = [52, 58, 61, 64].map((number) => ({ repo: 'acme/shop', number }))
-const band = (over: Partial<Band> = {}) =>
-  bandLines({ tracked, lookup, viewer: 'you', selected: keyFor('acme/shop', 58), armed: null, folded: false, perRow: 3, focused: false, ...over }, COLUMNS, style).lines
 const prompt = ['', dim('─'.repeat(COLUMNS)), `${bold('❯')} `, dim('─'.repeat(COLUMNS))]
 
 // The card opens upward from the reference under the pointer, #58 here, over the rows above it.
@@ -155,10 +147,9 @@ const hovered = (lines: string[]) => ({
 const card = hovered(cardLines(items[58]!, 'card', 'you'))
 const github = hovered(cardLines(items[58]!, 'github', 'you'))
 const scenes: Record<string, Scene> = {
-  // A reply with its references, the card of #58 open, and the tracked PRs above the prompt.
-  'reply.png': { rows: [...card.rows, ...band(), ...prompt], layers: card.layers },
+  // A reply with its references and the card of #58 open.
+  'reply.png': { rows: [...card.rows, ...prompt], layers: card.layers },
   'card-github.png': { rows: github.rows.slice(0, head.length + github.layers[0]!.lines.length + 1), layers: github.layers },
-  'band.png': { rows: [...band({ focused: true }).slice(1), ...prompt] },
 }
 
 function browser(): string {

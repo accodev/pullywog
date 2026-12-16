@@ -38,8 +38,6 @@ export type Item = {
 // keeps its last answer, but draws a gray ? and the setup card in its place.
 export type Entry = { item?: Item; error?: string; missing?: boolean; access?: Access; at: number; loading: boolean }
 export type Ref = { repo: string | null; number: number }
-export type Tracked = { repo: string; number: number }
-export type SavedList = { at: number; items: Tracked[] }
 
 // A failed fetch tries again sooner than a good one: GitHub's 5xx pages pass in seconds.
 export const ERROR_TTL_MS = 10_000
@@ -47,28 +45,8 @@ export const ERROR_TTL_MS = 10_000
 // minutes. Each fetch costs a request against the user's rate limit.
 export const FAST_MS = 10_000
 export const SLOW_MS = 300_000
-// The viewer's own open PR that cannot merge yet waits on a review, a check or a conflict: the
-// user wants to merge it the moment it can, so it skips the backoff. About 720 requests an hour
-// for each repo holding one.
-export const MINE_MS = 5_000
-// Below this many GraphQL points left in the hour, the 5 s tier gives way to the 10 s one and its
-// backoff: other sessions and the user's own gh calls share the same 5000.
-export const QUOTA_FLOOR = 1000
-// What GitHub's rateLimit field said on the last answer; resetAt in ms.
-export type Quota = { remaining: number; resetAt: number }
-export const quotaLow = (q: Quota | undefined, now: number) => !!q && q.remaining < QUOTA_FLOOR && now < q.resetAt
-// Which PRs get the 5 s tier: the viewer's own, tracked in the band, while the quota holds. A
-// reference that only shows in a reply keeps the old tiers.
-export type Mine = (i: Item) => boolean
-export const NOBODY: Mine = () => false
-export function mineOf(viewer: string, tracked: Tracked[], quota: Quota | undefined, now: number): Mine {
-  if (!viewer || quotaLow(quota, now)) return NOBODY
-  const keys = new Set(tracked.map((t) => keyFor(t.repo, t.number)))
-  return (i) => i.author === viewer && keys.has(keyFor(i.repo, i.number))
-}
-
 // How long an answer holds. A merged PR stays merged, and a number GitHub does not know stays unknown.
-export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined, mine: Mine): number {
+export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined): number {
   if (!e) return 0
   // Installing gh, signing in or getting SSO access takes minutes: asking every 10 s would only spend CPU.
   if (e.access) return SLOW_MS
@@ -77,15 +55,13 @@ export function entryDelay(e: Pick<Entry, 'item' | 'error' | 'missing' | 'access
   const i = e.item
   if (!i) return 0
   if (i.kind === 'pr' && i.state === 'MERGED') return Infinity
-  // A yellow ⇡ can merge already: only a PR that cannot merge yet is worth 5 s.
-  if (i.kind === 'pr' && i.state === 'OPEN' && mine(i) && !['ready', 'unstable'].includes(mergeHint(i, i.author) ?? '')) return MINE_MS
   const open = i.kind === 'pr' && (i.state === 'OPEN' || i.state === 'DRAFT')
   // GitHub answers UNKNOWN while it works out mergeability; null means it has no answer to give.
   if (open && (!!i.checks?.pending || i.mergeState === 'UNKNOWN' || i.review === 'REVIEW_REQUIRED')) return FAST_MS
   return SLOW_MS
 }
 // One query asks for the whole repo, so the repo goes as often as its busiest PR needs.
-export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], mine: Mine) => Math.min(Infinity, ...entries.map((e) => entryDelay(e, mine)))
+export const pollDelay = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => Math.min(Infinity, ...entries.map((e) => entryDelay(e)))
 
 // When a repo was last asked and how long it waits. A PR waiting days for a review, an EXPECTED
 // status or a WAITING check run looks busy for days: each answer that changes nothing doubles the
@@ -98,12 +74,12 @@ const printOne = (e: Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | unde
 }
 export const printOf = (entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[]) => entries.map(printOne).join(' ')
 // A failed answer backs off too: 10 s, 20 s, 40 s... up to the settled rate.
-export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number, mine: Mine): Sched {
+export function nextSched(prev: Sched | undefined, entries: (Pick<Entry, 'item' | 'error' | 'missing' | 'access'> | undefined)[], failed: boolean, at: number): Sched {
   if (failed) {
     const errors = (prev?.errors ?? 0) + 1
     return { at, delay: Math.min(ERROR_TTL_MS * 2 ** (errors - 1), SLOW_MS), print: prev?.print ?? '', errors }
   }
-  const base = pollDelay(entries, mine)
+  const base = pollDelay(entries)
   const print = printOf(entries)
   const same = base === FAST_MS && !!prev && !prev.errors && prev.print === print
   return { at, delay: same ? Math.min(prev.delay * 2, SLOW_MS) : base, print, errors: 0 }
@@ -117,37 +93,19 @@ export const isDue = (s: Sched | undefined, now: number) => !s || now - s.at >= 
 // cannot read yet) waits only on itself: its repo's schedule may never come round, as a merged PR
 // makes it Infinity. A failure keeps its repo's backoff, or a timeout would be asked every 10 s.
 const waiting = (e: Entry, s: Sched | undefined) => !e.item && !e.missing && !s?.errors
-export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number, mine: Mine): number[] {
+export function toAsk(entries: [number, Entry][], number: number, force: boolean, s: Sched | undefined, now: number): number[] {
   const hit = entries.find(([n]) => n === number)?.[1]
   if (hit?.loading) return []
   if (!hit || force) return [number]
-  if (waiting(hit, s) ? now - hit.at < entryDelay(hit, mine) : entryDelay(hit, mine) === Infinity || !isDue(s, now)) return []
+  if (waiting(hit, s) ? now - hit.at < entryDelay(hit) : entryDelay(hit) === Infinity || !isDue(s, now)) return []
   // A render asks for its numbers every second: a known one still goes only when its own delay has passed.
-  return entries.filter(([, e]) => !e.loading && entryDelay(e, mine) < Infinity && now - e.at >= entryDelay(e, mine)).map(([n]) => n)
+  return entries.filter(([, e]) => !e.loading && entryDelay(e) < Infinity && now - e.at >= entryDelay(e)).map(([n]) => n)
 }
 
 // The cached answers of one repo, by number, for the schedule and for asking the whole repo at once.
 export function repoEntries(cache: Map<string, Entry>, repo: string): [number, Entry][] {
   const prefix = `${repo.toLowerCase()}#`
   return [...cache].filter(([k]) => k.startsWith(prefix)).map(([k, e]): [number, Entry] => [Number(k.slice(prefix.length)), e]).sort((a, b) => a[0] - b[0])
-}
-
-// The tracked repos whose turn has come, with the numbers to ask: merged and unknown numbers are left out.
-export function duePolls(refs: Tracked[], lookup: (t: Tracked) => Entry | undefined, sched: Map<string, Sched>, now: number, mine: Mine): { repo: string; numbers: number[] }[] {
-  const byRepo = new Map<string, Tracked[]>()
-  for (const t of refs) byRepo.set(t.repo, [...(byRepo.get(t.repo) ?? []), t])
-  const due: { repo: string; numbers: number[] }[] = []
-  for (const [repo, list] of byRepo) {
-    // Each number waits for its own delay too: a busy PR does not drag a settled one along.
-    const live = list.filter((t) => {
-      const e = lookup(t)
-      return entryDelay(e, mine) < Infinity && !e?.loading && (!e || now - e.at >= entryDelay(e, mine))
-    })
-    const s = sched.get(repo.toLowerCase())
-    if (!live.length || !(isDue(s, now) || live.some((t) => !lookup(t) || waiting(lookup(t)!, s)))) continue
-    due.push({ repo, numbers: [...new Set(live.map((t) => t.number))] })
-  }
-  return due
 }
 
 // ---------- Asking GitHub ----------
@@ -305,8 +263,6 @@ export function readGh<T>(stdout: string, stderr: string, code: number): { body:
   }
 }
 export const BATCH = 40
-// A saved list goes once no session has used it for this long.
-export const TRACKED_TTL_MS = 14 * 86_400_000
 
 // `owner/repo#1234` or a GitHub pull or issue URL, as the Claude Code mod finds them; a `#` after a
 // word character, `[`, `#` or `/` is a heading, an anchor or a link label. The pattern also matches a
@@ -407,7 +363,7 @@ export function plainCells(line: string): string[] {
   return cells
 }
 
-// The Claude Code mod's query: the band and the card need the same fields.
+// The Claude Code mod's query: the card needs these fields.
 export const FIELDS = `
   __typename
   ... on PullRequest { number title url state isDraft author { login } additions deletions changedFiles reviewDecision mergeStateStatus createdAt updatedAt mergedAt closedAt headRefName baseRefName
@@ -420,7 +376,7 @@ export const FIELDS = `
 
 export function query(repo: string, numbers: number[]) {
   const [owner, name] = repo.split('/')
-  return `query { viewer { login } rateLimit { remaining resetAt } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
+  return `query { viewer { login } repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ${FIELDS} }`).join('\n')} } }`
 }
 
 type Count = { state: string; count: number }
@@ -494,22 +450,19 @@ export type GqlError = { message: string; type?: string; path?: (string | number
 export type Got = { number: number; item?: Item; missing?: true; error?: string }
 // GitHub's answer for one repo's numbers. Only a NOT_FOUND on a number's own alias makes it no
 // reference: a null from a timeout on a large statusCheckRollup, or SAML, is a failure to retry.
-export function readAnswer(repo: string, numbers: number[], out: RunOut): { viewer?: string; quota?: Quota; got: Got[] } {
+export function readAnswer(repo: string, numbers: number[], out: RunOut): { viewer?: string; got: Got[] } {
   const fail = (error: string) => ({ got: numbers.map((number) => ({ number, error })) })
   if (out.limited && out.code !== 0) return fail(out.stderr)
-  const read = readGh<{ data?: { viewer?: { login: string } | null; rateLimit?: { remaining: number; resetAt: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.code)
+  const read = readGh<{ data?: { viewer?: { login: string } | null; repository?: Record<string, Raw | null> | null }; errors?: GqlError[] }>(out.stdout, out.stderr, out.code)
   if ('error' in read) return fail(read.error)
   const body = read.body
   const viewer = body.data?.viewer?.login
-  const rl = body.data?.rateLimit
-  const quota = rl ? { quota: { remaining: rl.remaining, resetAt: Date.parse(rl.resetAt) } } : {}
   const found = body.data?.repository
   const errors = body.errors ?? []
-  if (!found) return { viewer, ...quota, ...fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`})`) }
+  if (!found) return { viewer, ...fail(errors[0]?.message ?? `GitHub sent no data (${out.stderr.trim().split('\n')[0] || `gh exited ${out.code}`})`) }
   const notFound = new Set(errors.filter((e) => e.type === 'NOT_FOUND').map((e) => e.path?.[1]))
   return {
     viewer,
-    ...quota,
     got: numbers.map((number): Got => {
       const raw = found[`n${number}`]
       if (raw) return { number, item: toItem(repo, raw) }
@@ -519,302 +472,7 @@ export function readAnswer(repo: string, numbers: number[], out: RunOut): { view
   }
 }
 
-// `2d`, `5h`, `20m`: how long ago, for a chip.
-export function age(iso?: string, now = Date.now()) {
-  if (!iso) return ''
-  const minutes = Math.max(0, Math.round((now - Date.parse(iso)) / 60_000))
-  return minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`
-}
-
-// The band's group: 0 needs you (your review is asked for, or your PR fails its checks or got
-// changes requested), 1 waiting (open, or not loaded yet), 2 done (merged or closed).
-export function groupOf(item: Item | undefined, viewer: string) {
-  if (!item) return 1
-  if (item.state !== 'OPEN' && item.state !== 'DRAFT') return 2
-  if (!viewer) return 1
-  if (item.requested?.includes(viewer)) return 0
-  if (item.author === viewer && (item.checks?.failed || item.review === 'CHANGES_REQUESTED')) return 0
-  return 1
-}
-
-// ---------- The tracked list ----------
-
-const isTracked = (t: unknown): t is Tracked => !!t && typeof (t as Tracked).repo === 'string' && typeof (t as Tracked).number === 'number'
-export const savedItems = (saved: unknown) => (Array.isArray((saved as SavedList | undefined)?.items) ? (saved as SavedList).items.filter(isTracked) : [])
-export const sameList = (a: Tracked[], b: Tracked[]) => a.length === b.length && a.every((t, i) => keyFor(t.repo, t.number) === keyFor(b[i]!.repo, b[i]!.number))
-export const withTracked = (items: Tracked[], t: Tracked) => (items.some((i) => keyFor(i.repo, i.number) === keyFor(t.repo, t.number)) ? items : [...items, t])
-export const withoutTracked = (items: Tracked[], key: string) => items.filter((t) => keyFor(t.repo, t.number) !== key)
-
-// The list's name in the store: one per GitHub repo, its worktrees and clones included, or per folder
-// outside git; one per session when sharing is off.
-export function listName(share: boolean, sessionId: string, repo: string | null, cwd: string) {
-  if (!share) return `session.${sessionId}`
-  return repo ? `repo.${repo}` : `dir.${cwd}`
-}
-
-// Lists no session has used for TRACKED_TTL_MS go.
-export function pruned(lists: Record<string, SavedList>, keep: string, now = Date.now()) {
-  return Object.fromEntries(Object.entries(lists).filter(([k, v]) => k === keep || (v && typeof v.at === 'number' && now - v.at <= TRACKED_TTL_MS)))
-}
-
-// ---------- The band ----------
-
-export type Band = {
-  tracked: Tracked[]
-  lookup: (t: Tracked) => Entry | undefined
-  viewer: string
-  selected: string | null
-  armed: string | null
-  folded: boolean
-  perRow: number
-  // Keys are listed only while the band has the keyboard.
-  focused: boolean
-}
-export type Style = { mark: (text: string) => string; bold: (text: string) => string }
-// What a click at a row and column hits: the top line folds the band, a chip selects its PR.
-export type Hit = { row: number; from: number; to: number; target: 'bar' | string }
-
-// Design R1: the chips start one cell in, so the dot after the marker sits under the top line's first ┈.
-export const INDENT = 1
-// Shorter than this a title says too little to tell PRs apart: fewer chips go on a row instead.
-const MIN_TITLE = 8
-
-const cut = (s: string, n: number) => (n <= 0 ? '' : s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s)
-
-// Lines are built as runs, not strings, so they can be measured and cut without parsing ANSI.
-// `mark` takes the host's accent color.
-export type Run = { text: string; tone?: Tone; bold?: boolean; mark?: boolean }
-const cellsOf = (runs: Run[]) => runs.reduce((n, r) => n + r.text.length, 0)
-const draw = (runs: Run[], s: Style) => runs.map((r) => {
-  let text = r.tone ? paint(r.tone, r.text) : r.text
-  if (r.mark) text = s.mark(text)
-  return r.bold ? s.bold(text) : text
-}).join('')
-
-// Cut run by run, so a cut line keeps each part's color. Pi's main screen throws on a line wider
-// than the terminal, so every band line goes through this last.
-export function fit(runs: Run[], width: number): Run[] {
-  const out: Run[] = []
-  let left = Math.max(0, width)
-  for (const r of runs) {
-    if (left <= 0) break
-    if (r.text.length <= left) { out.push(r); left -= r.text.length; continue }
-    out.push({ ...r, text: cut(r.text, left) })
-    break
-  }
-  return out
-}
-
-// The user merges their own PRs, so the hint is for those only. GitHub lets UNSTABLE merge too:
-// its failing checks are not required, so it gets the hint in warn. A merged PR gets none: its
-// dot already says merged. DIRTY: the branch conflicts with its base, so it cannot merge until
-// the user resolves it.
-export function mergeHint(item: Item, viewer: string): 'ready' | 'unstable' | 'conflicts' | undefined {
-  if (item.kind !== 'pr' || !viewer || item.author !== viewer) return undefined
-  if (item.state !== 'OPEN') return undefined
-  if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS') return 'ready'
-  if (item.mergeState === 'DIRTY') return 'conflicts'
-  return item.mergeState === 'UNSTABLE' ? 'unstable' : undefined
-}
-const HINT_TONE = { ready: 'open', unstable: 'warn', conflicts: 'closed' } as const
-const HINT_MARK = { ready: ' ⇡', unstable: ' ⇡', conflicts: ' ⇞' } as const
-
-function chipRuns(t: Tracked, entry: Entry | undefined, selected: boolean, room: number, viewer = ''): Run[] {
-  const item = entry?.item
-  const runs: Run[] = [selected ? { text: '▎', mark: true } : { text: ' ' }]
-  if (!item) runs.push({ text: `${entry?.access ? '?' : entry?.error ? '×' : '○'} `, tone: 'dim' }, { text: `#${t.number}`, tone: 'link', bold: true })
-  else runs.push({ text: entry?.access ? '? ' : `${DOT} `, tone: entry?.error || entry?.access ? 'dim' : toneOf(item) }, { text: `#${t.number}`, tone: 'link', bold: true }, { text: ` ${cut(item.title, room)}`, bold: selected })
-  // After the title, so a cut title keeps it; its cells count in the chip's width.
-  const hint = item && mergeHint(item, viewer)
-  if (hint) runs.push({ text: HINT_MARK[hint], tone: HINT_TONE[hint], bold: true })
-  return runs
-}
-
-// Text and cells together, so the band can pad chips to tight columns without measuring ANSI.
-export function chip(t: Tracked, entry: Entry | undefined, selected: boolean, s: Style, room = Infinity, viewer = ''): { text: string; cells: number } {
-  const runs = chipRuns(t, entry, selected, room, viewer)
-  return { text: draw(runs, s), cells: cellsOf(runs) }
-}
-
-export function keysFor(b: Band): string[] {
-  const picked = b.tracked.find((t) => keyFor(t.repo, t.number) === b.selected)
-  if (!picked) return []
-  const item = b.lookup(picked)?.item
-  const keys: string[] = []
-  if (item) {
-    const isOpen = item.kind === 'pr' && (item.state === 'OPEN' || item.state === 'DRAFT')
-    if (isOpen && item.author !== b.viewer) keys.push(b.armed === b.selected ? 'a press again to approve' : 'a approve', 'r request changes')
-    if (runIds(item).length) keys.push('f re-run failed')
-    keys.push('o open', 'c copy link')
-  }
-  keys.push('x remove', 'esc back')
-  return keys
-}
-
-export const runIds = (item: Item) => [...new Set((item.failing ?? []).flatMap((f) => /\/actions\/runs\/(\d+)/.exec(f.url ?? '')?.[1] ?? []))]
-
-// The tracked list in groups (needs you, waiting, done), the same order the band draws it in.
-export function ordered(b: Pick<Band, 'tracked' | 'lookup' | 'viewer'>): Tracked[][] {
-  const groups: Tracked[][] = [[], [], []]
-  for (const t of b.tracked) groups[groupOf(b.lookup(t)?.item, b.viewer)]!.push(t)
-  return groups
-}
-
-// Columns take only what their chips need, so short titles leave room for long ones; one title
-// length for all keeps the cut even across the band.
-export function columnsFor(chips: { cells: number; title: number }[][], room: number, min = MIN_TITLE): { widths: number[]; title: number } {
-  const per = Math.max(0, ...chips.map((r) => r.length))
-  const longest = Math.max(0, ...chips.flat().map((c) => c.title))
-  const at = (cap: number) => Array.from({ length: per }, (_, i) => Math.max(0, ...chips.map((r) => (r[i] ? r[i]!.cells - r[i]!.title + Math.min(r[i]!.title, cap) : 0))) + (i < per - 1 ? 3 : 0))
-  let cap = longest
-  while (cap > min && at(cap).reduce((n, w) => n + w, 0) > room) cap--
-  return { widths: at(cap), title: cap }
-}
-
-const fill = (n: number): Run => ({ text: '┈'.repeat(Math.max(0, n)), tone: 'dim' })
-
-// Words when there is room, a count when there is not: the color says pass, fail or running either way.
-export function checksWords(c?: Checks, short = false): Run | null {
-  if (!c?.total) return null
-  if (c.failed) return { text: short ? `✗ ${c.failed}/${c.total}` : `✗ ${c.failed} of ${c.total} checks failed`, tone: 'closed' }
-  if (c.pending) return { text: short ? `◌ ${c.total - c.pending}/${c.total}` : '◌ checks running', tone: 'warn' }
-  return { text: short ? `✓ ${c.ok}/${c.total}` : '✓ checks passed', tone: 'open' }
-}
-
-// The bottom line holds the selected PR's details and keys on one row, so selecting never moves
-// the prompt; no line is wider than `width`, which Pi's main screen would refuse.
-export function bandLines(b: Band, width: number, s: Style): { lines: string[]; hits: Hit[] } {
-  if (!b.tracked.length) return { lines: [], hits: [] }
-  const W = Math.max(0, width)
-  const need = ordered(b)[0]!.length
-  const toggle = b.folded ? ' [+]' : ' [-]'
-  const head: Run[] = [{ text: '  ' }, { text: '┈┈ ', tone: 'dim' }, { text: 'tracked prs' }, { text: ` · ${b.tracked.length}`, tone: 'dim' }, ...(need ? [{ text: ` · ${need} need you`, tone: 'warn' as Tone }] : []), { text: ' ' }]
-  const lines = ['', draw(fit([...head, fill(W - cellsOf(head) - toggle.length), { text: toggle, tone: 'dim' }], W), s)]
-  const hits: Hit[] = [{ row: 1, from: 2, to: W, target: 'bar' }]
-  if (b.folded) return { lines, hits }
-
-  const flat = ordered(b).flat()
-  // A narrow terminal or a high bandPerRow: fewer chips to a row until titles keep MIN_TITLE.
-  let per = Math.max(1, b.perRow)
-  let layout: { widths: number[]; title: number }
-  let rows: Tracked[][]
-  for (;;) {
-    rows = []
-    for (let i = 0; i < flat.length; i += per) rows.push(flat.slice(i, i + per))
-    const sizes = rows.map((r) => r.map((t) => ({ cells: cellsOf(chipRuns(t, b.lookup(t), false, Infinity, b.viewer)), title: b.lookup(t)?.item?.title.length ?? 0 })))
-    layout = columnsFor(sizes, W - INDENT, per > 1 ? MIN_TITLE : 1)
-    if (per === 1 || layout.widths.reduce((n, w) => n + w, 0) <= W - INDENT) break
-    per--
-  }
-  for (const r of rows) {
-    let col = INDENT
-    const runs: Run[] = [{ text: ' '.repeat(INDENT) }]
-    r.forEach((t, i) => {
-      const key = keyFor(t.repo, t.number)
-      const c = chipRuns(t, b.lookup(t), b.selected === key, layout.title, b.viewer)
-      hits.push({ row: lines.length, from: col, to: col + layout.widths[i]!, target: key })
-      runs.push(...c, { text: i < r.length - 1 ? ' '.repeat(Math.max(0, layout.widths[i]! - cellsOf(c))) : '' })
-      col += layout.widths[i]!
-    })
-    lines.push(draw(fit(runs, W), s))
-  }
-  lines.push(draw(fit([{ text: '  ' }, ...bottomRuns(b, W - 2)], W), s))
-  return { lines, hits }
-}
-
-export function bottomLine(b: Band, width: number, s: Style): string {
-  return draw(bottomRuns(b, width), s)
-}
-
-// Room goes first from the checks' words, then the author and age, then keys
-// from the end; x and, while focused, esc go last, since they are how one gets out.
-export function bottomRuns(b: Band, width: number): Run[] {
-  const picked = b.tracked.find((t) => keyFor(t.repo, t.number) === b.selected)
-  if (!picked) return [fill(width)]
-  const item = b.lookup(picked)?.item
-  const keys = keysFor(b).filter((k) => b.focused || k !== 'esc back').map((k) => ({ key: k.slice(0, k.indexOf(' ')), label: k.slice(k.indexOf(' ') + 1) }))
-  const keysLength = () => keys.reduce((n, k, i) => n + (i ? 3 : 0) + k.key.length + 2 + k.label.length, 0)
-  const num = `#${picked.number}`
-  const words = item ? [item.author, age(item.created)].filter(Boolean).join(' · ') : ''
-  const lead = 3 + num.length + 3
-  const tail = 2
-  let checks = item ? checksWords(item.checks) : null
-  let room = width - lead - keysLength() - tail
-  const detailOf = (w: string) => (w ? 1 + w.length : 0) + (checks ? (w ? 3 : 1) + checks.text.length : 0)
-  if (checks && detailOf(words) > room) checks = checksWords(item!.checks, true)
-  let shownWords = words
-  if (detailOf(shownWords) > room) {
-    const spare = room - 1 - (checks ? 3 + checks.text.length : 0)
-    shownWords = spare >= 2 ? cut(words, spare) : ''
-  }
-  if (detailOf(shownWords) > room) checks = null
-  const keep = new Set(['x', 'esc'])
-  while (room < 0 && keys.length) {
-    const i = keys.map((k) => keep.has(k.key)).lastIndexOf(false)
-    keys.splice(i < 0 ? keys.length - 1 : i, 1)
-    room = width - lead - keysLength() - tail
-  }
-  const detail: Run[] = []
-  if (shownWords) detail.push({ text: ` ${shownWords}`, tone: 'dim' })
-  if (checks) detail.push({ text: shownWords ? ' · ' : ' ', tone: 'dim' }, checks)
-  const keyRuns: Run[] = keys.flatMap((k, i) => [...(i ? [{ text: ' · ', tone: 'dim' as Tone }] : []), { text: k.key, mark: true }, { text: `: ${k.label}`, tone: 'dim' as Tone }])
-  const runs: Run[] = [{ text: '┈┈ ', tone: 'dim' }, { text: num, tone: 'link', bold: true }, ...detail, ...(keys.length ? [{ text: ' · ', tone: 'dim' as Tone }] : []), ...keyRuns, { text: ' ' }]
-  return fit([...runs, fill(width - cellsOf(runs))], width)
-}
-
-// The chip one step from `selected` in the band's order: ↑ and ← go back, ↓, → and Tab forward.
-export function step(b: Pick<Band, 'tracked' | 'lookup' | 'viewer' | 'selected'>, by: number): string | null {
-  const flat = ordered(b).flat().map((t) => keyFor(t.repo, t.number))
-  if (!flat.length) return null
-  const at = b.selected ? flat.indexOf(b.selected) : -1
-  if (at < 0) return flat[by > 0 ? 0 : flat.length - 1]!
-  return flat[Math.max(0, Math.min(flat.length - 1, at + by))]!
-}
-
-// ---------- Copying a link as rich text ----------
-
-const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-
-// The Windows clipboard's HTML format: a header of byte offsets around the fragment.
-export function cfHtml(fragment: string) {
-  const pre = '<html><body><!--StartFragment-->'
-  const post = '<!--EndFragment--></body></html>'
-  const bytes = (x: string) => Buffer.byteLength(x, 'utf8')
-  const header = (a: number, b: number, c: number, d: number) =>
-    `Version:0.9\r\nStartHTML:${String(a).padStart(10, '0')}\r\nEndHTML:${String(b).padStart(10, '0')}\r\nStartFragment:${String(c).padStart(10, '0')}\r\nEndFragment:${String(d).padStart(10, '0')}\r\n`
-  const startHtml = bytes(header(0, 0, 0, 0))
-  const startFragment = startHtml + bytes(pre)
-  const endFragment = startFragment + bytes(fragment)
-  const endHtml = endFragment + bytes(post)
-  return header(startHtml, endHtml, startFragment, endFragment) + pre + fragment + post
-}
-
-// The title as the link, then `acme/shop#58`: what a chat shows when it takes rich text. The plain
-// text names no repo on its first line, since the URL on the second names it.
-export function linkFormats(item: Item) {
-  const name = `${item.repo}#${item.number}`
-  return { name, html: cfHtml(`<a href="${escapeHtml(item.url)}">${escapeHtml(item.title)}</a> ${escapeHtml(name)}`), text: `${item.title} (#${item.number})\n${item.url}` }
-}
-
 // ---------- /pullywog ----------
-
-// What /pullywog track and untrack take: a reference as findRefs reads it, or a bare number.
-export function parseRef(arg: string): Ref | null {
-  const f = findRefs(arg.trim(), true)[0]
-  if (f) return f.number > 0 ? { repo: f.repo, number: f.number } : null
-  // GitHub numbers start at 1.
-  const n = /^#?0*([1-9]\d*)$/.exec(arg.trim())
-  return n ? { repo: null, number: Number(n[1]) } : null
-}
-
-// The soonest check of these repos, in ms from now; undefined when none is scheduled.
-export function nextCheck(sched: Map<string, Sched>, repos: string[], now: number): number | undefined {
-  const due = repos.flatMap((r) => {
-    const s = sched.get(r.toLowerCase())
-    return s && s.delay < Infinity ? [s.at + s.delay - now] : []
-  })
-  return due.length ? Math.max(0, Math.min(...due)) : undefined
-}
 
 // The labels of the markdown links drawn, to the reference each stands for, newest last. A label
 // keeps the first reference it drew: another link with the same label (`this PR`, or `#12` of
@@ -861,7 +519,7 @@ function githubLine(g: GithubState): string {
   if (g.access === 'signed-out') return 'signed out: run gh auth login'
   if (g.limitedUntil) return `rate limited: retrying at ${new Date(g.limitedUntil).toTimeString().slice(0, 5)}`
   if (!g.signedIn) return g.failing ? cutTo(`no answer from GitHub yet: ${g.failing.split('\n')[0]}`, HELP_WIDTH - 12) : 'not checked yet'
-  // An overdue check waits for a draw or the band's timer: no time to promise then.
+  // An overdue check waits for a draw: no time to promise then.
   const next = g.nextMs === undefined || g.nextMs <= 0 ? '' : ` · next check in ${Math.ceil(g.nextMs / 1000)} s`
   return `signed in · ${g.repos} repo${g.repos === 1 ? '' : 's'}${next}`
 }
@@ -879,29 +537,22 @@ function helpLines(host: 'claude' | 'pi', version: string | undefined, g: Github
     row('references', 'owner/repo#1234 or a GitHub link get a state dot'),
     row('', 'a bare #1234 stays text: it names no repo'),
     row('', claude ? 'hover: card · ctrl+click a link in the card: open it' : 'hover: card · ctrl+click a reference: open it'),
-    row('track', 'click a reference, or /pullywog track #1234 · untrack #1234'),
-    ...(claude ? [] : [row('', '/pullywog track alone: pick one of this session\'s references')]),
-    row('band', `${claude ? 'ctrl+x tab' : 'alt+a'}: focus · ↑ ↓ pick · esc back`),
-    row('', 'a approve (twice) · r request changes · f re-run failed'),
-    row('', "o open · c copy link · x remove · a and r: others' PRs"),
-    row('fold', claude ? '[-] above the band, or ctrl+x ctrl+a' : 'click [-] or [+] at the end of the top line'),
+    row('track', "click a reference: tracks it in lilypad's band"),
+    row('', '(install lilypad for the band; without it a click does nothing)'),
     row('marks', `${p('open', '⬤')} open · ${p('draft', '⬤')} draft · ${p('merged', '⬤')} merged · ${p('closed', '⬤')} closed · ${p('dim', '○')} loading`),
-    row('', `${p('dim', 'x')} failed (${p('dim', '×')} in the band) · ${p('dim', '?')} gh not set up`),
-    row('', `${p('open', '⇡')} green: ready to merge · ${p('warn', '⇡')} yellow: optional checks fail`),
-    row('', `${p('closed', '⇞')} red: merge conflicts · all three on your own open PRs only`),
+    row('', `${p('dim', 'x')} failed · ${p('dim', '?')} gh not set up`),
     row('github', githubLine(g)),
   ]
 }
 
-// `/pullywog <sub> <rest>`: the one command both agents register.
-type Sub = { sub: 'help' | 'track' | 'untrack'; rest: string } | { sub: 'unknown'; word: string }
-const SUBS = ['help', 'track', 'untrack'] as const
-const USAGE = '/pullywog help | track [#1234] | untrack #1234'
+// `/pullywog <sub>`: the one command both agents register. Tracking moved to lilypad.
+type Sub = { sub: 'help' } | { sub: 'unknown'; word: string }
+const SUBS = ['help'] as const
+const USAGE = '/pullywog help'
 function parseCommand(args: string): Sub {
-  const [word = '', ...rest] = args.trim().split(/\s+/)
+  const [word = ''] = args.trim().split(/\s+/)
   const sub = word.toLowerCase()
-  if (!sub) return { sub: 'help', rest: '' }
-  return (SUBS as readonly string[]).includes(sub) ? { sub: sub as 'help' | 'track' | 'untrack', rest: rest.join(' ') } : { sub: 'unknown', word }
+  return !sub || sub === 'help' ? { sub: 'help' } : { sub: 'unknown', word }
 }
 // One line: the help would push the mistake off a short screen.
 const unknownLine = (word: string) => `unknown: ${cutTo(word, 12)} · ${USAGE}`

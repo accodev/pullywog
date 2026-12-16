@@ -120,25 +120,6 @@ export class Terminal {
   }
 }
 
-// The Windows clipboard as HTML (last line) and as plain text, split by `---`.
-export function windowsClipboard(): { html: string, text: string } {
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-Command',
-    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -TextFormatType Html | Select-Object -Last 1; '---'; Get-Clipboard -TextFormatType UnicodeText"],
-  { encoding: 'utf8' })
-  const at = out.lastIndexOf('---')
-  return { html: out.slice(0, at), text: out.slice(at + 3) }
-}
-
-// `c` copies the selected PR: the Windows clipboard holds a rich-text link; elsewhere the plain text
-// goes out as an OSC 52 write, or the mod shows its own notice where the host takes the copy another way.
-export function copied(term: Terminal, n: number | null): boolean {
-  if (process.platform === 'win32') {
-    const clip = windowsClipboard()
-    return clip.html.includes(`#${n}</a>`) && clip.text.includes(`/${n}`)
-  }
-  return term.clipboardWrites().some(t => t.includes(`/${n}`)) || term.text().includes(`copied ${REPO}#${n}`)
-}
-
 // A fresh folder for one run's agent config, so every run starts the same way.
 export const scratch = (name: string): string => mkdtempSync(join(tmpdir(), `pullywog-${name}-`))
 

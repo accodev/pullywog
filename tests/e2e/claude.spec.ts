@@ -1,5 +1,5 @@
 // Drives a real fullscreen Claude Code session with the pullywog mod, then checks the dots, the hover
-// card, tracking, the band's keys and a long table.
+// card, that a click alone tracks nothing (the band is lilypad's), and a long table.
 // A fake model (model.ts) gives the replies, so no API key is needed. The references point at
 // pullywog's own PRs, which `gh` reads. Run from the repo root after `npm ci` with `npm run e2e:claude`.
 // Each screen is saved as text in e2e-out/. Exit code 0 means every check passed.
@@ -8,10 +8,11 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { baseEnv, checkGh, ghSpy, pathWithoutGh, SETUP_TITLE, REPO, report, ROOT, scratch, sleep, Terminal } from './kit.ts'
 import { requests, startModel } from './model.ts'
-import { A, B, C, checkBand } from './claude-band.ts'
 import { checkTable, LIST } from './claude-table.ts'
 
 const ROWS = 50, COLS = 170
+// PRs of pullywog that stay put: A and B merged, C a markdown link.
+const A = 30, B = 32, C = 33
 const KEY = 'sk-ant-e2e-fake-key-0000000000000000'
 
 const reply = [...Array.from({ length: 9 }, (_, i) => `Line ${i + 1}.`),
@@ -107,34 +108,26 @@ try {
 
   term.write(`\x1b[<35;${x};${Math.min(ROWS, y + 3)}M`) // the pointer leaves
   await sleep(1000)
-  await checkBand(term, checks, x, y)
+  // A plain click hands the reference to lilypad, which this session does not load: nothing shows.
+  term.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`)
+  await sleep(2000)
+  term.dump('3-click')
+  checks['a click alone tracks nothing'] = !term.text().includes('tracked prs') && term.find(`⬤ #${A}`) !== null
   await checkTable(term, checks)
-  // /pullywog prints the help with the live GitHub line; its subcommands track and untrack.
+  // /pullywog prints the help with the live GitHub line; tracking is lilypad's now.
   await term.send('/pullywog')
   await sleep(500)
   term.write('\r')
-  checks['/pullywog help'] = await term.wait(t => /pullywog: \d+\.\d+\.\d+ · GitHub PRs in the transcript/.test(t) && t.includes('ctrl+x tab: focus') && t.includes('a approve (twice) · r request changes · f re-run failed') && /github +signed in · \d+ repos?( · next check in \d+ s)? *$/m.test(t), 30, 'help')
+  checks['/pullywog help'] = await term.wait(t => /pullywog: \d+\.\d+\.\d+ · GitHub PRs in the transcript/.test(t) && t.includes("click a reference: tracks it in lilypad's band") && !t.includes('ctrl+x tab: focus') && /github +signed in · \d+ repos? *$/m.test(t), 30, 'help')
   term.dump('help')
   // Each mark in its state's palette color: green open, gray draft, magenta merged, red closed.
   const marks = term.find('marks       ⬤')
   const fgs = marks ? [12, 21, 31, 42].map((dx) => term.cell(marks[0] - 1 + dx, marks[1] - 1).fg) : []
   checks['/pullywog marks in state colors'] = fgs.join() === 'p2,p8,p5,p1'
-  await term.send('/pullywog track')
-  await sleep(500)
-  term.write('\r')
-  checks['/pullywog track lists references'] = await term.wait(t => t.includes('newest first, /pullywog track one:'), 30, 'track-list')
-  await term.send('/pullywog trak')
-  await sleep(500)
-  term.write('\r')
-  checks['/pullywog with a bad subcommand'] = await term.wait(t => t.includes('unknown: trak · /pullywog help | track [#1234] | untrack #1234'), 30, 'unknown')
   await term.send(`/pullywog track #${B}`)
   await sleep(500)
   term.write('\r')
-  checks['/pullywog track #N'] = await term.wait(t => t.includes(`tracking ${REPO}#${B}`) && t.includes('tracked prs'), 30, 'track')
-  await term.send(`/pullywog untrack #${B}`)
-  await sleep(500)
-  term.write('\r')
-  checks['/pullywog untrack #N'] = await term.wait(t => t.includes(`stopped tracking ${REPO}#${B}`), 30, 'untrack')
+  checks['/pullywog track is gone'] = await term.wait(t => t.includes('unknown: track · /pullywog help'), 30, 'unknown')
 } finally {
   await term.stop()
 }
