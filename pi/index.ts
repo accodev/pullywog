@@ -272,6 +272,8 @@ export default function pullywog(pi: ExtensionAPI) {
     cwd = c.cwd
     settings = readSettings((pi.getSettings() as Record<string, unknown>).pullywog)
     showWidget(c)
+    // Asked now: the model note waits only 2 s for it before the first prompt.
+    void askRepo().catch(() => {})
   })
 
   // A bare #1234 gets no chip: ask the model to name the repo of each reference.

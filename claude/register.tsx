@@ -778,6 +778,8 @@ export const register: Register = (on, options) => {
   const style = String(options.cardStyle ?? 'card').trim().toLowerCase() === 'github' ? 'github' : 'card'
   on('session.start', async ($, e, next) => {
     try { await $.command.register({ name: 'pullywog', description: 'pullywog: help', argumentHint: 'help' }) } catch {}
+    // Asked now: the model note waits only 2 s for it before the first prompt.
+    void cwdRepoNow($).catch(() => {})
     return next(e)
   })
   // A bare #1234 gets no chip: ask the model to name the repo of each reference.
