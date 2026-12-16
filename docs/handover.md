@@ -7,7 +7,7 @@ The band of tracked PRs above the prompt, its keys, the tracked lists and the 5 
 A plain click on a reference hands it to lilypad:
 
 - Claude Code: pullywog writes its own state value `{ plugin: 'pullywog', key: 'track' }` = `{ repo, number, at }` with `$.state.set`, declared in `types/contract.d.ts` (`plugin.json` `"types"`). lilypad hooks `on('state.set', { plugin: 'pullywog', key: 'track' })`. Any plugin may hook another's `state.set`; it needs neither the contract nor a dependency. Checked in a real session on 2.1.327 and 2.1.348 with two probe plugins, and in lilypad's e2e with both mods loaded.
-- Pi: pullywog emits `pullywog:track` `{ repo, number }` on `pi.events`; lilypad listens with `pi.events.on`.
+- Pi: pullywog emits `pullywog:track` `{ repo, number, at }` on `pi.events`; lilypad listens with `pi.events.on`.
 
 Without lilypad nobody hears the click, so it does nothing. `at` makes a second click on the same reference a new value.
 

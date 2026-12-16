@@ -5,7 +5,7 @@ import type { TUI } from '@earendil-works/pi-tui'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { watchPointer } from './pointer.ts'
 import {
-  BATCH, helpLines, claimLabel, noteHandler, parseCommand, SUBS, unknownLine, classifyAccess, githubClient, globalAccess, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, query, SLOW_MS, toAsk,
+  BATCH, helpLines, claimLabel, noteHandler, parseCommand, SUBS, unknownLine, classifyAccess, githubClient, globalAccess, nextSched, rateMessage, readAnswer, repoEntries, decorate, findRefs, keyFor, query, SLOW_MS, toAsk, TRACK_EVENT, trackPayload,
   type Entry, type Ref, type Sched,
 } from './prs.ts'
 
@@ -17,10 +17,6 @@ const version = (() => {
     return undefined
   }
 })()
-
-// What a plain click on a reference sends on Pi's event bus. lilypad listens and adds the PR or
-// issue to its band; without lilypad nobody hears it, and the click does nothing.
-export const TRACK_EVENT = 'pullywog:track'
 
 type Settings = { cardStyle: 'card' | 'github' }
 function readSettings(raw: unknown): Settings {
@@ -51,7 +47,6 @@ function run(argv: string[], options: { cwd?: string; stdin?: string; timeoutMs?
 
 export default function pullywog(pi: ExtensionAPI) {
   let settings = readSettings(undefined)
-  let ctx: ExtensionContext | undefined
   let tui: TUI | undefined
   let cwd = process.cwd()
   // The session folder's GitHub repo: undefined until asked, null when it has none.
@@ -199,8 +194,10 @@ export default function pullywog(pi: ExtensionAPI) {
   // ---------- Handing a click to lilypad ----------
 
   async function handOff(r: Ref) {
-    const repo = r.repo ?? (await askRepo())
-    if (repo) pi.events.emit(TRACK_EVENT, { repo, number: r.number })
+    const payload = trackPayload(r, r.repo ? undefined : await askRepo())
+    if (!payload) return
+    // After a reload the old context throws on any call: the click is lost, not the reader.
+    try { pi.events.emit(TRACK_EVENT, payload) } catch {}
   }
 
   // No band of its own: the widget draws nothing and is there for the TUI, which the pointer reader needs.
@@ -263,7 +260,6 @@ export default function pullywog(pi: ExtensionAPI) {
     description: 'pullywog: help',
     getArgumentCompletions: (prefix) => SUBS.filter((s) => s.startsWith(prefix.trim().toLowerCase())).map((s) => ({ value: s, label: s })),
     handler: async (args, c) => {
-      ctx = c
       const p = parseCommand(args)
       if (p.sub === 'unknown') return c.ui.notify(unknownLine(p.word), 'warning')
       showHelp(c)
@@ -271,7 +267,6 @@ export default function pullywog(pi: ExtensionAPI) {
   })
 
   pi.on('session_start', async (_e, c) => {
-    ctx = c
     // A new or resumed session can run in another folder: its repo is asked again.
     if (c.cwd !== cwd) cwdRepo = undefined
     cwd = c.cwd
