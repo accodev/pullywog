@@ -1,5 +1,5 @@
-// The parts of the Pi extension that need no Pi host: finding references, the GraphQL query, the
-// tracked list and the band's lines. `node --test pi/tests.ts` runs them as they are.
+// The parts of the Pi extension that need no Pi host: finding references, the GraphQL query and
+// the handoff of a click to lilypad. `node --test pi/tests.ts` runs them as they are.
 
 export type Checks = { ok: number; failed: number; pending: number; total: number }
 export type Item = {
@@ -569,3 +569,13 @@ function modelNote(repo?: string | null): string {
 export type { GithubState }
 export { HELP_WIDTH, SUBS, USAGE, githubLine, helpLines, modelNote, parseCommand, unknownLine }
 export type { Sub }
+
+// ---------- Handing a click to lilypad ----------
+
+// The channel lilypad listens on, and what a plain click on a chip sends: `at` makes a second click
+// on the same chip a new value, so it tracks again after lilypad removed it.
+export const TRACK_EVENT = 'pullywog:track'
+export function trackPayload(ref: Pick<Ref, 'repo' | 'number'>, cwdRepo: string | null | undefined, at = Date.now()): { repo: string; number: number; at: number } | null {
+  const repo = ref.repo ?? cwdRepo
+  return repo ? { repo, number: ref.number, at } : null
+}

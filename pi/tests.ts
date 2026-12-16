@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import {
-  DOT, paint, decorate, findRefs, keyFor, plainCells, query, refAt, toItem, HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, readGh, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Entry, type Item, type Raw, toAsk, MAX_PARK_MS,
+  DOT, paint, decorate, findRefs, keyFor, plainCells, query, refAt, toItem, HELP_WIDTH, USAGE, modelNote, noteHandler, claimLabel, LINKS_MAX, parseCommand, unknownLine, helpLines, githubLine, readGh, ERROR_TTL_MS, FAST_MS, SLOW_MS, GRAPHQL_URL, LIMIT_MS, TOKEN_RETRY_MS, accessLines, classifyAccess, entryDelay, githubClient, isDue, nextSched, pollDelay, rateLimit, rateMessage, readAnswer, repoEntries, type Access, type Fetcher, type Sched, type Runner, type Entry, type Item, type Raw, toAsk, MAX_PARK_MS, TRACK_EVENT, trackPayload,
 } from './prs.ts'
 import { CARD_WIDTH, accessCard, cardLines, errorCard } from './card.ts'
 import { readReport } from './pointer.ts'
@@ -623,4 +623,17 @@ test('/pullywog reads its subcommand: none or help; track, untrack and anything 
   assert.deepEqual(parseCommand('#12'), { sub: 'unknown', word: '#12' })
   assert.equal(unknownLine('trak'), `unknown: trak · ${USAGE}`)
   assert.ok(unknownLine('x'.repeat(200)).length <= HELP_WIDTH)
+})
+
+test('a click hands lilypad the reference on pullywog:track, its repo from the folder when bare', () => {
+  assert.equal(TRACK_EVENT, 'pullywog:track')
+  assert.deepEqual(trackPayload({ repo: 'acme/shop', number: 58 }, 'other/repo', 1), { repo: 'acme/shop', number: 58, at: 1 })
+  assert.deepEqual(trackPayload({ repo: null, number: 58 }, 'acme/shop', 1), { repo: 'acme/shop', number: 58, at: 1 })
+  // No repo to name: nothing is sent.
+  assert.equal(trackPayload({ repo: null, number: 58 }, null), null)
+  assert.equal(trackPayload({ repo: null, number: 58 }, undefined), null)
+  // Two clicks on the same chip are two values, so a PR lilypad removed comes back.
+  const first = trackPayload({ repo: 'acme/shop', number: 58 }, null, 1)!
+  const second = trackPayload({ repo: 'acme/shop', number: 58 }, null, 2)!
+  assert.notEqual(first.at, second.at)
 })

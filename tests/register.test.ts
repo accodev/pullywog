@@ -291,6 +291,15 @@ test('a plain click on a reference hands it to lilypad through the track value; 
   const value = JSON.parse(toasts[0]!.replace(/^heard /, '')) as { repo: string; number: number; at: unknown }
   expect(value).toMatchObject({ repo: 'acme/pos-api', number: 1319 })
   expect(typeof value.at).toBe('number')
+  // A second click on the same chip is a new write with a later `at`, so lilypad tracks it again after
+  // its x removed it.
+  await new Promise((r) => setTimeout(r, 5))
+  await reply.press({ key: String(link?.props.key), link: { href: PR.url } })
+  await clock.settle()
+  expect(toasts).toHaveLength(2)
+  const again = JSON.parse(toasts[1]!.replace(/^heard /, '')) as { repo: string; number: number; at: number }
+  expect(again).toMatchObject({ repo: 'acme/pos-api', number: 1319 })
+  expect(again.at).toBeGreaterThan(value.at as number)
   // No band of its own and no gh run: without lilypad a click does nothing.
   expect(runs.length).toBe(before)
   const above = await $.ui.mount({

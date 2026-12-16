@@ -815,7 +815,8 @@ export const register: Register = (on, options) => {
     if (!refs.length) return next(e)
     await syncClock($)
     for (const r of refs) want($, r)
-    // Bare references wait for the folder's repo, which gh could not name while it was missing.
+    // A bare #1234 gets no chip, but the model note names the folder's repo: ask gh again once it
+    // could not, so the next request's note has it.
     if (access && cwdRepo === null) void cwdRepoNow($)
 
     const { Box, Text, Markdown, Link } = $.ui.resolve(e)

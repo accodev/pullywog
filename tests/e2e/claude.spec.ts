@@ -51,7 +51,13 @@ const checks: Record<string, boolean> = {}
 // and no box-drawing frame sits on its edge.
 function card(): { cells: number, holes: number, frame: number, width: number } {
   const gray: [number, number][] = []
-  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (term.cell(c, r).bg === 'p236') gray.push([r, c])
+  for (let r = 0; r < ROWS; r++) {
+    const row: [number, number][] = []
+    for (let c = 0; c < COLS; c++) if (term.cell(c, r).bg === 'p236') row.push([r, c])
+    // Claude Code 2.1.348 paints a full-width row in the same gray (the prompt line): no card is that
+    // wide, so such a row is the host's.
+    if (row.length < COLS - 4) gray.push(...row)
+  }
   if (!gray.length) return { cells: 0, holes: 0, frame: 0, width: 0 }
   const rs = gray.map(g => g[0]), cs = gray.map(g => g[1])
   const top = Math.min(...rs), bottom = Math.max(...rs), left = Math.min(...cs), right = Math.max(...cs)
