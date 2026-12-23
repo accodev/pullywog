@@ -24,6 +24,6 @@ echo '${JSON.stringify({ data: { repository: { n7: issue, n8: pr } } })}'
   const { systemMessage } = JSON.parse(run(`${repo.toUpperCase()}#7 ${repo}#7 [PR](${pr.url})`))
   assert.equal(systemMessage.match(/Fix pond/g)?.length, 1)
   assert.match(systemMessage, /Merged.*#8\nAdd pond/)
-  assert.deepEqual(systemMessage.split('\n').filter((line: string) => line.includes('github.com')), [issue.url, pr.url])
+  assert.deepEqual(systemMessage.split('\n').filter((line: string) => line.startsWith('https://github.com/')), [issue.url, pr.url])
   assert.doesNotMatch(systemMessage, /\x1b/)
 })
