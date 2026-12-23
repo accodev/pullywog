@@ -7,7 +7,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/accodev/pullywog/badge)](https://scorecard.dev/viewer/?uri=github.com/accodev/pullywog)
 [![license](https://img.shields.io/github/license/accodev/pullywog)](LICENSE)
 
-pullywog turns GitHub pull request and issue references in your agent's replies into live chips. It works in Claude Code and in Pi.
+pullywog turns GitHub pull request and issue references in your agent's replies into live chips. Claude Code and Pi show chips. [Codex](#codex) shows text cards after each reply.
 
 ![pullywog](https://raw.githubusercontent.com/accodev/pullywog/screenshots/reply.png)
 
@@ -78,9 +78,22 @@ Run `/reload` to load it. In Pi's fullscreen mode it works as in Claude Code.
 
 Pi's regular mode, tmux, Zellij and Screen send no mouse events. There the dots still show, but cards do not open.
 
+### Codex
+
+From the repository root, with Node.js 22.13 or newer and an authenticated GitHub CLI, run
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add pullywog@pullywog
+```
+
+Start a new Codex session and review the hook in `/hooks`. The [Stop hook](https://learn.chatgpt.com/docs/hooks) sends up to three distinct references from the final reply to github.com through `gh`. Codex displays the cards together as a warning. Each repository lookup can take up to three seconds.
+
+Codex exposes no transcript renderer or pointer events through these hooks. Cards are snapshots, with no inline chips, hover, lilypad clicks, or `/pullywog` command.
+
 ## Commands
 
-Both agents have one command, `/pullywog` or `/pullywog help`. It shows what the dots mean, and whether pullywog can read GitHub: signed in, signed out, gh missing or rate limited.
+Claude Code and Pi have one command, `/pullywog` or `/pullywog help`. It shows what the dots mean, and whether pullywog can read GitHub: signed in, signed out, gh missing or rate limited.
 
 `/pullywog track` and `/pullywog untrack` went with the band to lilypad, as `/lilypad track` and `/lilypad untrack`. Before 2.0.0 they were `/track` and `/untrack`.
 

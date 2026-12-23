@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --experimental-strip-types --no-warnings \"${PLUGIN_ROOT}/codex/stop.ts\"",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  }
+}

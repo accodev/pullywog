@@ -1,0 +1,6 @@
+{
+  "name": "pullywog",
+  "version": "4.1.0",
+  "description": "Show GitHub pull request and issue cards after Codex replies.",
+  "hooks": "./codex/hooks.json"
+}
