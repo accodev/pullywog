@@ -32,8 +32,8 @@ for (const [repo, refs] of repos) {
   for (const { item, error, number } of got) {
     if (error) cards.push(`pullywog could not read ${repo}#${number}. Check gh auth status and repository access.`)
     if (!item) continue
-    const lines = cardLines(item, 'card', viewer ?? '')
-    cards.push(lines.map(line => stripVTControlCharacters(line).trim()).filter(Boolean).join('\n'))
+    const lines = cardLines(item, 'plain', viewer ?? '')
+    cards.push(stripVTControlCharacters(lines.join('\n')))
   }
 }
 if (cards.length) console.log(JSON.stringify({ systemMessage: cards.join('\n\n') }))

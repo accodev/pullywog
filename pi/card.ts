@@ -78,7 +78,7 @@ function parts(item: Item, viewer: string) {
 
 // The card a hover on a reference opens, as the Claude Code mod's: `card` (state, title, who and
 // when, size, checks, reviews, threads) or `github`, laid out as GitHub's own hover card.
-export function cardLines(item: Item, style: 'card' | 'github', viewer: string): string[] {
+export function cardLines(item: Item, style: 'card' | 'github' | 'plain', viewer: string): string[] {
   const { person, people, title } = parts(item, viewer)
   if (style === 'github') {
     const repoUrl = 'https://github.com/' + item.repo
@@ -122,12 +122,14 @@ export function cardLines(item: Item, style: 'card' | 'github', viewer: string):
     const threads = item.threads?.length ?? 0
     if (threads) facts.push([linked(`${threads} open review thread${threads === 1 ? '' : 's'}`, item.url)])
   }
-  return popup([
+  const rows = [
     [seg(` ${STATE_WORD[item.state] ?? item.state} `, 'black', { pill: PILL[item.state] ?? 100, bold: true }), seg('  '), linked(item.repo, 'https://github.com/' + item.repo, 'dim'), seg(' '), linked('#' + item.number, item.url, 'dim')],
     title,
     ...facts,
-    [seg(short(item.url), 'link', { href: item.url })],
-  ])
+  ]
+  // Codex wraps text itself and needs an intact URL for copying.
+  if (style === 'plain') return [...rows.map(row => row.map(s => s.text).join('').trim()), item.url]
+  return popup([...rows, [linked(short(item.url), item.url, 'link')]])
 }
 
 // The card of a lookup that failed: its error, in red.
