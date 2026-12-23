@@ -1,14 +1,13 @@
 name: e2e
 
-# Drives real Claude Code and Pi sessions in a pseudo-terminal: dots, hover card, tracking, the band's
-# keys. A fake model in tests/e2e/model.ts gives the replies, so no API key is needed; `gh` reads
-# pullywog's own PRs with the workflow's token.
+# Local model servers keep the terminal tests independent of model credentials.
+# Claude Code and Pi read public PRs, while Codex uses a fixed GitHub response.
 on:
   push:
     branches: [main]
-    paths: [claude/**, pi/**, tests/e2e/**, package.json, package-lock.json, .github/workflows/e2e.yml]
+    paths: [claude/**, codex/**, .codex-plugin/**, .agents/plugins/**, .github/tools/test/**, pi/**, tests/e2e/**, package.json, package-lock.json, .github/workflows/e2e.yml]
   pull_request:
-    paths: [claude/**, pi/**, tests/e2e/**, package.json, package-lock.json, .github/workflows/e2e.yml]
+    paths: [claude/**, codex/**, .codex-plugin/**, .agents/plugins/**, .github/tools/test/**, pi/**, tests/e2e/**, package.json, package-lock.json, .github/workflows/e2e.yml]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +22,12 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  claude-code:
+  terminal:
+    name: ${{ matrix.agent == 'claude' && 'claude-code' || matrix.agent }}
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: [claude, codex]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -34,7 +38,7 @@ jobs:
           node-version: 22
 
       # From the lockfile in .github/tools/test, pinned by hash. Installed outside the checkout: claude plugin validate counts the plugin's files.
-      - name: Install Claude Code
+      - name: Install the pinned CLIs
         run: |
           cp .github/tools/test/package.json .github/tools/test/package-lock.json "$RUNNER_TEMP"
           npm ci --prefix "$RUNNER_TEMP" --no-audit --no-fund
@@ -44,12 +48,12 @@ jobs:
         run: npm ci
 
       - name: Run
-        run: npm run e2e:claude
+        run: npm run e2e:${{ matrix.agent }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: e2e-claude-code
+          name: e2e-${{ matrix.agent }}
           path: e2e-out
 
   pi:
