@@ -17,6 +17,7 @@
     "typecheck:pi": "tsc -p pi",
     "test:pi": "node --experimental-strip-types --no-warnings --test pi/tests.ts codex/tests.ts",
     "e2e:claude": "node --experimental-strip-types --no-warnings tests/e2e/claude.spec.ts",
+    "e2e:codex": "node --experimental-strip-types --no-warnings tests/e2e/codex.spec.ts",
     "e2e:pi": "node --experimental-strip-types --no-warnings tests/e2e/pi.spec.ts"
   },
   "peerDependencies": {

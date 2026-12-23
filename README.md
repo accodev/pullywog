@@ -123,15 +123,16 @@ npm run typecheck:pi
 npm run test:pi
 ```
 
-The end-to-end tests drive real Claude Code and Pi sessions in a terminal. A fake model writes the replies, so they need no API key:
+The end-to-end tests drive real Claude Code, Codex and Pi sessions in a terminal. A fake model writes the replies, so they need no API key:
 
 ```sh
 npm ci
 npm run e2e:claude
+npm run e2e:codex
 npm run e2e:pi
 ```
 
-Each screen is saved as text in `e2e-out/`. CI runs both on every pull request that touches `claude/`, `pi/` or `tests/e2e/`.
+Each screen is saved as text in `e2e-out/`. The Codex test uses Codex CLI 0.180.0 and a simulated GitHub CLI. CI runs all three suites for changes to any agent or the terminal tests.
 
 The README images come from `scripts/screenshots.ts`, which draws them on made-up repos and people:
 
