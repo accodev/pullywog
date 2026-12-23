@@ -1,6 +1,6 @@
 {
   "name": "pullywog",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "engines": {
     "claude-code": ">=2.1.327"
   },

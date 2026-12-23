@@ -1,6 +1,6 @@
 {
   "name": "@accodev/pullywog",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "GitHub pull request chips and hover cards for Claude Code and Pi.",
   "license": "MIT",
   "type": "module",
@@ -15,7 +15,7 @@
   },
   "scripts": {
     "typecheck:pi": "tsc -p pi",
-    "test:pi": "node --experimental-strip-types --no-warnings --test pi/tests.ts",
+    "test:pi": "node --experimental-strip-types --no-warnings --test pi/tests.ts codex/tests.ts",
     "e2e:claude": "node --experimental-strip-types --no-warnings tests/e2e/claude.spec.ts",
     "e2e:pi": "node --experimental-strip-types --no-warnings tests/e2e/pi.spec.ts"
   },
