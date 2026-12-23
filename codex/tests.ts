@@ -8,8 +8,9 @@ import { test } from 'node:test'
 test('Codex Stop emits one plain card per reference and ignores code', { skip: process.platform === 'win32' }, t => {
   const dir = mkdtempSync(join(tmpdir(), 'pullywog-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const issue = { __typename: 'Issue', number: 7, state: 'OPEN', title: 'Fix pond', url: 'https://github.com/a/b/issues/7' }
-  const pr = { ...issue, __typename: 'PullRequest', number: 8, state: 'MERGED', title: 'Add pond', url: 'https://github.com/a/b/pull/8' }
+  const repo = 'a/' + 'pond'.repeat(15)
+  const issue = { __typename: 'Issue', number: 7, state: 'OPEN', title: 'Fix pond', url: `https://github.com/${repo}/issues/7` }
+  const pr = { ...issue, __typename: 'PullRequest', number: 8, state: 'MERGED', title: 'Add pond', url: `https://github.com/${repo}/pull/8` }
   writeFileSync(join(dir, 'gh'), `#!/bin/sh
 echo '${JSON.stringify({ data: { repository: { n7: issue, n8: pr } } })}'
 `, { mode: 0o755 })
@@ -20,8 +21,9 @@ echo '${JSON.stringify({ data: { repository: { n7: issue, n8: pr } } })}'
   })
   assert.equal(run(null), '')
   assert.equal(run('`a/b#7` #7'), '')
-  const { systemMessage } = JSON.parse(run('A/B#7 a/b#7 [PR](https://github.com/a/b/pull/8)'))
+  const { systemMessage } = JSON.parse(run(`${repo.toUpperCase()}#7 ${repo}#7 [PR](${pr.url})`))
   assert.equal(systemMessage.match(/Fix pond/g)?.length, 1)
   assert.match(systemMessage, /Merged.*#8\nAdd pond/)
+  assert.deepEqual(systemMessage.split('\n').filter((line: string) => line.includes('github.com')), [issue.url, pr.url])
   assert.doesNotMatch(systemMessage, /\x1b/)
 })
